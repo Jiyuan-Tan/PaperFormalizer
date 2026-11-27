@@ -108,6 +108,19 @@ export const graphScanSchema = z.object({
 });
 export type GraphScan = z.infer<typeof graphScanSchema>;
 
+/** A graph scan file read and checked (`graphScanSchema`), its declarations read one by one: the
+ *  whole library's scan, like the graph, passes V8's longest string (`json_stream.ts`). */
+export async function readGraphScanFile(file: string): Promise<ReturnType<typeof graphScanSchema.safeParse>> {
+  const { readJsonStreamed } = await import("../shared/json_stream.js");
+  return graphScanSchema.safeParse(await readJsonStreamed(file, ["declarations"]));
+}
+
+/** `scan` written to `file` atomically, one declaration per line. */
+export async function writeGraphScanFile(file: string, scan: GraphScan): Promise<void> {
+  const { writeJsonStreamedAtomic } = await import("../shared/json_stream.js");
+  await writeJsonStreamedAtomic(file, scan as unknown as Record<string, unknown>, ["declarations"]);
+}
+
 /** Declaration kinds that travel with the theorems that need them (never proposed alone). */
 export const DEFINITION_KINDS: ReadonlySet<string> = new Set(["def", "instance", "structure", "class", "inductive", "opaque", "abbrev"]);
 
@@ -526,11 +539,11 @@ async function wholeLibraryInWorkspace(args: { cfg: ToolkitConfig; ws: string; e
   args.log(`toolkit graph: lake ${scanArgs.join(" ")} (in ${ws})`);
   const r = await exec("lake", scanArgs, cwd);
   if (r.code !== 0 || !existsSync(wsOut)) throw fail(`lake ${scanArgs.join(" ")}`, r);
-  const parsed = graphScanSchema.safeParse(JSON.parse(await readFile(wsOut, "utf8")));
+  const parsed = await readGraphScanFile(wsOut);
   if (!parsed.success) throw new Error(`toolkit graph: ${wsOut} does not match the graph scan schema: ${parsed.error.message}`);
   const generation = await pinnedGeneration(ws);
   const scan: GraphScan = { ...parsed.data, excluded_papers: excluded, ...(generation !== undefined ? { generation } : {}) };
-  await writeTextAtomic(out, JSON.stringify(scan));
+  await writeGraphScanFile(out, scan);
   return scan;
 }
 
@@ -594,7 +607,7 @@ async function graphScanAt(args: Parameters<typeof runGraphScan>[0], exec: LeanE
   const { recordScan, scanCurrent } = await import("../shared/build_inputs.js");
   const sig = await graphScanSignature(cfg, scope.papers).catch(() => null);
   if (sig && (await scanCurrent(out, libs, sig))) {
-    const prior = graphScanSchema.safeParse(JSON.parse(await readFile(out, "utf8")));
+    const prior = await readGraphScanFile(out);
     if (prior.success) {
       args.log(`toolkit graph: reusing ${out} (the toolkit and ${scope.papers.join(", ") || "no paper"} unchanged since it was taken)`);
       return prior.data;
@@ -632,11 +645,11 @@ async function graphScanAt(args: Parameters<typeof runGraphScan>[0], exec: LeanE
   }, args.log);
   if (build.code !== 0 || !r) throw new Error(`toolkit graph: \`${built}\` failed:\n${tail(`${build.stdout}\n${build.stderr}`)}`);
   if (r.code !== 0 || !existsSync(out)) throw new Error(`toolkit graph: \`lake ${scanArgs.join(" ")}\` failed:\n${tail(`${r.stdout}\n${r.stderr}`)}`);
-  const parsed = graphScanSchema.safeParse(JSON.parse(await readFile(out, "utf8")));
+  const parsed = await readGraphScanFile(out);
   if (!parsed.success) throw new Error(`toolkit graph: ${out} does not match the graph scan schema: ${parsed.error.message}`);
   const generation = at ? await pinnedGeneration(at.ws) : undefined;
   const scan: GraphScan = { ...parsed.data, ...(generation !== undefined ? { generation } : {}) };
-  if (generation !== undefined) await writeTextAtomic(out, JSON.stringify(scan));
+  if (generation !== undefined) await writeGraphScanFile(out, scan);
   if (sig) await recordScan(out, { sig, modules: libs });
   return scan;
 }

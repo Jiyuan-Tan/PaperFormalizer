@@ -820,7 +820,9 @@ export async function runGardenRound(args: {
 /** The scan `refreshToolkitGraph` last wrote (`.lake/build/paperformalizer/graph_scan.json`), or null. */
 export async function readGraphScan(cfg: Pick<ToolkitConfig, "toolkitRoot">): Promise<GraphScan | null> {
   const p = path.join(cfg.toolkitRoot, ".lake", "build", "paperformalizer", "graph_scan.json");
-  return existsSync(p) ? (JSON.parse(await readFile(p, "utf8")) as GraphScan) : null;
+  if (!existsSync(p)) return null;
+  const { readJsonStreamed } = await import("../shared/json_stream.js");
+  return readJsonStreamed<GraphScan>(p, ["declarations"]);
 }
 
 // ─── files ─────────────────────────────────────────────────────────────────

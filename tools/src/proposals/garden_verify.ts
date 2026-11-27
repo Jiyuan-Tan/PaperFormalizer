@@ -26,7 +26,7 @@
 //
 // Always in the shared tree (`withSharedTree`), never in a run workspace: a workspace builds its
 // pinned generation of the toolkit, never the edits (only the baseline build runs in one, on purpose).
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -40,7 +40,7 @@ import { updateLedger } from "../toolkit/ledger.js";
 import { parseGardenChecklist, type GardenBatch } from "./garden.js";
 import { axiomsProbeFailure, axiomsProbeText, detectToolkitIndexStep, realApplyDeps, shq, toolkitGateChain, type GateStep } from "./gate.js";
 import { rewriteReferences } from "./move.js";
-import { healthRegressions, refreshToolkitGraph, toolkitHealth, toolkitOnly, type ToolkitGraph } from "./toolkit_graph.js";
+import { healthRegressions, readToolkitGraphFile, refreshToolkitGraph, toolkitHealth, toolkitOnly, type ToolkitGraph } from "./toolkit_graph.js";
 
 export interface VerifyDeps {
   /** A shell command (lake, the lints): exit code and its full output. */
@@ -50,12 +50,28 @@ export interface VerifyDeps {
   /** A workspace of the toolkit as it was at `rev` (`realBaselineWorkspace`), for a paper that fails
    *  after the edits: built there, does it fail before them too? */
   baselineWorkspace?: (cfg: ToolkitConfig, rev: string, slug: string, log: (m: string) => void) => Promise<BaselineWorkspace | { why: string }>;
+  /** The toolkit graph committed at `rev` (`doc/toolkit_graph.json`), or null when git has none;
+   *  throws when it does not parse. Default: `git show`'s output read as a stream (the graph is
+   *  past V8's longest string: never one string, `committedGraph`). */
+  committedGraph?: (rev: string, cwd: string) => Promise<ToolkitGraph | null>;
+}
+
+/** `git show <rev>:doc/toolkit_graph.json`, its output parsed as it streams (`readToolkitGraphFile`). */
+export async function committedGraph(rev: string, cwd: string): Promise<ToolkitGraph | null> {
+  const child = spawn("git", ["show", `${rev}:doc/toolkit_graph.json`], { cwd, stdio: ["ignore", "pipe", "ignore"] });
+  const exited = new Promise<number>((resolve) => child.on("close", (code) => resolve(code ?? 1)));
+  child.stdout.setEncoding("utf8");
+  let graph: ToolkitGraph | null = null;
+  let err: unknown = null;
+  try { graph = await readToolkitGraphFile(child.stdout as AsyncIterable<string>, `${rev}:doc/toolkit_graph.json`); } catch (e) { err = e; child.kill(); }
+  if ((await exited) !== 0) return null;
+  if (err) throw err;
+  return graph;
 }
 
 export const realVerifyDeps: VerifyDeps = {
   run: realApplyDeps.run,
   git: (args, cwd) => {
-    // The committed doc/toolkit_graph.json is read through here: ~300 MB over a hundred papers.
     const r = spawnSync("git", args, { cwd, encoding: "utf8", maxBuffer: 1024 * 1024 * 1024 });
     return { code: r.status ?? 1, stdout: r.stdout ?? "" };
   },
@@ -467,15 +483,12 @@ async function verifyGardenHere(args: {
   // judges are in the shared tree, in no generation yet.)
   let regressions: string[] = [];
   if (built) {
-    const graphAt = d.git(["show", `${baseline}:doc/toolkit_graph.json`], root);
     let beforeGraph: ToolkitGraph | null = null;
-    if (graphAt.code === 0) {
-      const committedGraph = graphAt.stdout; // the committed file, not model output
-      try {
-        beforeGraph = toolkitOnly(JSON.parse(committedGraph) as ToolkitGraph);
-      } catch {
-        args.log(`the committed doc/toolkit_graph.json is unreadable; the health comparison is skipped`);
-      }
+    try {
+      const g = await (d.committedGraph ?? committedGraph)(baseline, root); // the committed file, not model output
+      beforeGraph = g ? toolkitOnly(g) : null;
+    } catch {
+      args.log(`the committed doc/toolkit_graph.json is unreadable; the health comparison is skipped`);
     }
     const afterGraph = await (args.graphAfter ?? (() => refreshToolkitGraph({ toolkit: cfg, log: args.log, scope: { qid: "_garden", papers: [] }, local: false })))()
       .catch((err: unknown) => { args.log(`the toolkit graph after the edits could not be taken (${err instanceof Error ? err.message.split("\n")[0] : String(err)}); the health comparison is skipped`); return null; });

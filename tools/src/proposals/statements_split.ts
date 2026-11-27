@@ -14,12 +14,13 @@
 // `proposal_id` and `decision` from the shard when set there, else from the single file (same
 // name). A shard whose merge changes nothing is not rewritten: the merge is idempotent.
 import { createHash } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { mkdir, readFile, rename, rm } from "node:fs/promises";
 import path from "node:path";
 import { withStoreLock } from "../shared/build_mutex.js";
 import type { ToolkitConfig } from "../toolkit/config.js";
 import { writeJsonAtomic } from "../shared/json_atomic.js";
+import { streamJsonArrays } from "../shared/json_stream.js";
 import { loadShard, statementEntrySchema, statementShardDir, statementStoreLockPath, statementStorePath, type StatementEntry, type StatementStore } from "./statements.js";
 
 export const STATEMENTS_USAGE =
@@ -29,86 +30,18 @@ export const STATEMENTS_USAGE =
   "  shard is not rewritten). The file stays for processes on older code; --retire-monolith renames it\n" +
   "  doc/statements.json.bak after the merge (once no such process is left).";
 
-/** A string's next quote or backslash. */
-const STRING_STOP = /["\\]/g;
-
 /**
  * The entries of a store file `{version, entries: [...]}`, each parsed alone as the file is read;
- * returns the file without its entries (`{version, entries: []}`, parsed). A character scan that
- * tracks strings and nesting: an entry is the text of one top-level object of the `entries` array.
+ * returns the file without its entries (`{version, entries: []}`, parsed): `streamJsonArrays`, its
+ * elements objects.
  */
 export async function* streamStoreEntries(file: string): AsyncGenerator<unknown, unknown> {
-  let skeleton = ""; // the file but the entries' text
-  let depth = 0;
-  let inStr = false;
-  let esc = false;
-  let entriesDepth = -1; // the depth inside the `entries` array while it is read, else -1
-  let elem: string | null = null; // an entry's text read so far (carried across chunks)
-  for await (const chunk of createReadStream(file, { encoding: "utf8", highWaterMark: 1 << 20 }) as AsyncIterable<string>) {
-    let start = elem !== null ? 0 : -1;
-    for (let i = 0; i < chunk.length; i += 1) {
-      const c = chunk.charCodeAt(i);
-      if (inStr) {
-        if (esc) { esc = false; if (start < 0) skeleton += chunk[i]; continue; }
-        // to the string's next quote or backslash at once (most of the file is string)
-        STRING_STOP.lastIndex = i;
-        const j = STRING_STOP.exec(chunk)?.index ?? chunk.length;
-        if (start < 0) skeleton += chunk.slice(i, j + 1);
-        if (j < chunk.length) { if (chunk.charCodeAt(j) === 0x5c) esc = true; else inStr = false; }
-        i = j;
-        continue;
-      }
-      if (c === 0x22) {
-        inStr = true;
-        if (start < 0) {
-          if (entriesDepth >= 0) throw new Error(`${file}: an entry of \`entries\` is not an object`);
-          skeleton += '"';
-        }
-        continue;
-      }
-      if (c === 0x7b || c === 0x5b) { // { [
-        depth += 1;
-        if (start >= 0) continue;
-        if (entriesDepth >= 0) {
-          if (c !== 0x7b) throw new Error(`${file}: an entry of \`entries\` is not an object`);
-          start = i;
-          elem = "";
-          continue;
-        }
-        if (c === 0x5b && depth === 2 && /"entries"\s*:\s*$/.test(skeleton)) {
-          skeleton += "[]";
-          entriesDepth = depth;
-          continue;
-        }
-        skeleton += chunk[i];
-        continue;
-      }
-      if (c === 0x7d || c === 0x5d) { // } ]
-        depth -= 1;
-        if (start >= 0) {
-          if (depth === entriesDepth) {
-            const text = elem + chunk.slice(start, i + 1);
-            elem = null;
-            start = -1;
-            yield JSON.parse(text);
-          }
-          continue;
-        }
-        if (entriesDepth >= 0 && depth === entriesDepth - 1) { entriesDepth = -1; continue; }
-        skeleton += chunk[i];
-        continue;
-      }
-      if (start >= 0) continue;
-      if (entriesDepth >= 0) {
-        if (c === 0x2c || c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09) continue;
-        throw new Error(`${file}: an entry of \`entries\` is not an object`);
-      }
-      skeleton += chunk[i];
-    }
-    if (start >= 0) elem += chunk.slice(start);
+  const it = streamJsonArrays(file, ["entries"], { elements: "object" });
+  for (;;) {
+    const n = await it.next();
+    if (n.done) return n.value;
+    yield n.value.value;
   }
-  if (depth !== 0 || inStr || elem !== null) throw new Error(`${file}: the file ends inside a value (truncated?)`);
-  return JSON.parse(skeleton);
 }
 
 /** An entry as `writeJsonAtomic` writes it inside a shard (`{version, entries}`, two-space indent). */

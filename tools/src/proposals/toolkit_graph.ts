@@ -537,16 +537,31 @@ export async function refreshToolkitGraph(args: {
     const carried = carriedPaperUses(prior, graph.excluded_papers);
     if (Object.keys(carried).length) graph.excluded_paper_uses = carried;
   }
-  const { writeJsonAtomic } = await import("../shared/json_atomic.js");
-  await writeJsonAtomic(toolkitGraphPath(args.toolkit), graph);
+  await writeToolkitGraphFile(toolkitGraphPath(args.toolkit), graph);
   const left = graph.excluded_papers ?? [];
   args.log(`toolkit graph: ${counts}${left.length ? `; ${left.length} paper(s) left out (they do not build): ${left.join(", ")}` : ""} → ${toolkitGraphPath(args.toolkit)}`);
   return graph;
+}
+
+/** The graph's large arrays: written one element per line and read element by element
+ *  (`json_stream.ts`; the whole graph passed V8's longest string as the library grew). */
+const GRAPH_ARRAYS = ["nodes", "edges"] as const;
+
+/** `graph` written to `file` atomically, its nodes and edges one per line. */
+export async function writeToolkitGraphFile(file: string, graph: ToolkitGraph): Promise<void> {
+  const { writeJsonStreamedAtomic } = await import("../shared/json_stream.js");
+  await writeJsonStreamedAtomic(file, graph as unknown as Record<string, unknown>, GRAPH_ARRAYS);
+}
+
+/** A graph file (or its text, `label` naming it), read without holding its text as one string. */
+export async function readToolkitGraphFile(source: string | AsyncIterable<string>, label?: string): Promise<ToolkitGraph> {
+  const { readJsonStreamed } = await import("../shared/json_stream.js");
+  return readJsonStreamed<ToolkitGraph>(source, GRAPH_ARRAYS, label);
 }
 
 /** The graph on file, or null. */
 export async function readToolkitGraph(cfg: ToolkitConfig): Promise<ToolkitGraph | null> {
   const f = toolkitGraphPath(cfg);
   if (!existsSync(f)) return null;
-  return JSON.parse(await readFile(f, "utf8")) as ToolkitGraph;
+  return readToolkitGraphFile(f);
 }
