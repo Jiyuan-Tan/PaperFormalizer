@@ -598,15 +598,17 @@ async function notGeneration(ws: string, gen: string, pinned: readonly string[],
 
 /** A doc file at least this large is left out of a promotion's workspace (the toolkit graph, a
  *  single-file statement store not yet split: no gate reads or writes them; a promotion's own are
- *  written after its commit). */
+ *  written after its commit). Never the private copies (`DOC_PRIVATE`), whatever their size: a commit
+ *  reads and installs them, and one left out reads as moved (`before` null) at every commit. */
 export const DOC_COPY_MAX_BYTES = 64 << 20;
 /** Left out of a promotion's workspace's `doc/` whatever their size: the statement store's shards
  *  (`doc/statements/`, every paper's: no gate reads or writes them, as when it was one large file). */
 const DOC_LEFT_OUT = ["statements"];
 
 /** `from` copied to `at` (a directory recursively), but for lock files, a paper's `tmp/` scratch
- *  (`paperTmp`), the entries of `from` named in `leftOut`, and files of `maxBytes` or more. */
-async function copyIn(from: string, at: string, opts: { paperTmp?: boolean; maxBytes?: number; leftOut?: readonly string[] } = {}): Promise<void> {
+ *  (`paperTmp`), the entries of `from` named in `leftOut`, and files of `maxBytes` or more (but for
+ *  the entries of `from` named in `anySize`). */
+async function copyIn(from: string, at: string, opts: { paperTmp?: boolean; maxBytes?: number; leftOut?: readonly string[]; anySize?: readonly string[] } = {}): Promise<void> {
   if (!existsSync(from)) return;
   await cp(from, at, {
     recursive: true,
@@ -614,7 +616,7 @@ async function copyIn(from: string, at: string, opts: { paperTmp?: boolean; maxB
       if (LOCKISH.test(path.basename(src))) return false;
       if (opts.paperTmp && src === path.join(from, PAPER_TMP_DIR)) return false;
       if (opts.leftOut?.some((e) => src === path.join(from, e))) return false;
-      if (opts.maxBytes !== undefined) { try { const st = statSync(src); if (st.isFile() && st.size >= opts.maxBytes) return false; } catch { return false; } }
+      if (opts.maxBytes !== undefined && !opts.anySize?.some((e) => src === path.join(from, e))) { try { const st = statSync(src); if (st.isFile() && st.size >= opts.maxBytes) return false; } catch { return false; } }
       return true;
     },
   });
@@ -639,7 +641,7 @@ async function detach(t: ToolkitLayout, ws: string, papers: readonly string[]): 
   await copyIn(path.join(t.root, `${t.papersLib}.lean`), barrel);
   // doc/: copies, the largest stores left out
   await rm(path.join(ws, "doc"), { recursive: true, force: true });
-  await copyIn(path.join(t.root, "doc"), path.join(ws, "doc"), { maxBytes: DOC_COPY_MAX_BYTES, leftOut: DOC_LEFT_OUT });
+  await copyIn(path.join(t.root, "doc"), path.join(ws, "doc"), { maxBytes: DOC_COPY_MAX_BYTES, leftOut: DOC_LEFT_OUT, anySize: DOC_PRIVATE });
   const files: Record<string, string> = {};
   const tracked = [
     ...(await Promise.all(papers.map(async (p) => [

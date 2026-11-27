@@ -21,7 +21,7 @@ import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { withLakeBuildLock } from "../shared/build_mutex.js";
-import { spawnWithInactivityTimeout } from "../workers/spawn.js";
+import { spawnWithInactivityTimeout, verifyMaxTotalMs } from "../workers/spawn.js";
 import { bashBinary } from "../local_config.js";
 import { MODELS } from "../models.js";
 import { claudeRoleModel } from "../claude_roles.js";
@@ -233,7 +233,7 @@ export const realApplyDeps: CoordinateApplyDeps = {
       // Inactivity bounds a SILENT hang; the wall-clock backstop bounds a step that spins
       // while emitting output. `PAPERFORMALIZER_VERIFY_MAX_MS=0` disables the backstop. Both kinds
       // surface as `timedOut` → escalate (preserve).
-      const maxTotalMs = Number(process.env.PAPERFORMALIZER_VERIFY_MAX_MS ?? 60 * 60 * 1000);
+      const maxTotalMs = verifyMaxTotalMs();
       const r = await spawnWithInactivityTimeout(bashBinary(), ["-c", cmd], {
         cwd, env, inactivityTimeoutMs: 30 * 60 * 1000, maxTotalMs,
       });

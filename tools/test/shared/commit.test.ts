@@ -13,7 +13,7 @@ import { LAKE_LOCK_CLEAN_BUILD, openFluxSession, recordToolkitClean, stampedClea
 import { appendLedgerDeclarations } from "../../src/toolkit/ledger.js";
 import { toolkitLayout, toolkitScope, toolkitSignature } from "../../src/shared/build_inputs.js";
 import {
-  clearCommit, COMMIT_LAKE, commitOnFile, dropArchive, honourCommit, COMMIT_ORPHAN_MS, COMMIT_STEP, commitJournalFile, commitToolkit, prepareCommit, prepareWorkspace, readCommitJournal, recoverCommit, strictBaseSwitch, undoCommit, withPromoWorkspace,
+  clearCommit, COMMIT_LAKE, commitOnFile, DOC_COPY_MAX_BYTES, dropArchive, honourCommit, COMMIT_ORPHAN_MS, COMMIT_STEP, commitJournalFile, commitToolkit, prepareCommit, prepareWorkspace, readCommitJournal, recoverCommit, strictBaseSwitch, undoCommit, withPromoWorkspace,
   type CommitManifest,
 } from "../../src/shared/commit.js";
 import { readCommitEvents } from "../../src/shared/lock_holds.js";
@@ -449,6 +449,27 @@ describe.skipIf(process.platform === "win32" || !haveTools)("toolkit commits", (
     expect(manifest(C).ledger.map((d) => d.name)).toEqual(["Toolkit.A.by_hand"]);
     expect(await commitToolkit(root, C, { log: quiet })).toMatchObject({ kind: "landed" });
     expect(JSON.parse(read("doc/ledger.json")).declarations.filter((d: { name: string }) => d.name === "Toolkit.A.by_hand")).toHaveLength(1);
+  }, 120_000);
+
+  it("copies the toolkit index whatever its size (a large one left out read as moved at every commit); other large docs stay out", async () => {
+    // (2026-11-27) the live index passed DOC_COPY_MAX_BYTES; left out, its `before` was null and every
+    // commit was refused "doc/toolkit_index.json changed since it was read"
+    const big = `{"v":"big","pad":"${"x".repeat(DOC_COPY_MAX_BYTES)}"}\n`;
+    await put("doc/toolkit_index.json", big);
+    await put("doc/big_graph.json", big);
+    try {
+      const { C } = await promotion("s5big", [], async (ws) => {
+        expect(statSync(path.join(ws, "doc", "toolkit_index.json")).size).toBe(Buffer.byteLength(big));
+        expect(existsSync(path.join(ws, "doc", "big_graph.json"))).toBe(false);
+        await writeTextAtomic(path.join(ws, "Toolkit", "A.lean"), "-- A s5big\n");
+        await writeTextAtomic(path.join(ws, "doc", "toolkit_index.json"), '{"v":"after big"}\n');
+      });
+      expect(manifest(C).sources.find((s) => s.rel === "doc/toolkit_index.json")).toMatchObject({ before: sha(big), after: sha('{"v":"after big"}\n') });
+      expect(await commitToolkit(root, C, { log: quiet })).toMatchObject({ kind: "landed" });
+      expect(read("doc/toolkit_index.json")).toBe('{"v":"after big"}\n');
+    } finally {
+      await unlink(path.join(root, "doc", "big_graph.json")).catch(() => {});
+    }
   }, 120_000);
 
   it("rejects signatures that vouch for nothing: CURRENT's or the live toolkit's", async () => {

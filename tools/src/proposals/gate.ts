@@ -14,7 +14,7 @@ import { divisionBarrelPath, type ToolkitConfig } from "../toolkit/config.js";
 import { removeLedgerDeclarations, type LedgerAdded } from "../toolkit/ledger.js";
 import { parseLakefileLean, parseLakefileToml } from "../toolkit/lakefile.js";
 import { parseAxiomReport } from "../verify/lean_evidence.js";
-import { spawnWithInactivityTimeout } from "../workers/spawn.js";
+import { spawnWithInactivityTimeout, verifyMaxTotalMs } from "../workers/spawn.js";
 
 export interface GateStep {
   label: string;
@@ -107,7 +107,7 @@ export const realApplyDeps: ApplyDeps = {
       const env = { ...process.env, ...opts.env };
       // Nested tsx subcommands open an IPC pipe under TMPDIR and collide on a per-run TMPDIR.
       delete env.TMPDIR;
-      const maxTotalMs = Number(process.env.PAPERFORMALIZER_VERIFY_MAX_MS ?? 60 * 60 * 1000);
+      const maxTotalMs = verifyMaxTotalMs();
       const r = await spawnWithInactivityTimeout(bashBinary(), ["-c", cmd], {
         cwd, env, inactivityTimeoutMs: 30 * 60 * 1000, maxTotalMs,
       });

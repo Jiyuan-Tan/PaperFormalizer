@@ -548,13 +548,21 @@ export async function paperDeclaredNames(cfg: ToolkitConfig, names: readonly str
   // grep: 0 = matches, 1 = none, anything else = it could not read the sources
   const stdout = await new Promise<string>((resolve, reject) => {
     execFile("grep", ["-rlF", "--include=*.lean", `--exclude-dir=${PAPER_TMP_DIR}`, ...leaves.flatMap((l) => ["-e", l]), dir], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024 }, (err, so, se) => {
-      if (!err || (err as { code?: unknown }).code === 1) resolve(err ? "" : so);
+      // (2026-11-27) a file another run removed between grep's listing and its read: no declaration
+      // of it is wanted; only that error is no error (it aborted a promotion's name recheck)
+      const vanishedOnly = (err as { code?: unknown } | null)?.code === 2 && se.trim() !== "" && se.trim().split("\n").every((l) => /No such file or directory$/.test(l));
+      if (!err || (err as { code?: unknown }).code === 1 || vanishedOnly) resolve(err && !vanishedOnly ? "" : so);
       else reject(new Error(`the papers' sources could not be searched for the target names (grep: ${se.trim() || err.message}); re-run once the toolkit graph builds`));
     });
   });
   const wanted = new Set(names);
   for (const f of stdout.split("\n").filter(Boolean)) {
-    for (const x of declaredNames(await readFile(f, "utf8"))) if (wanted.has(x.name)) out.add(x.name);
+    const text = await readFile(f, "utf8").catch((e: unknown) => {
+      if ((e as { code?: unknown }).code === "ENOENT") return null;
+      throw e;
+    });
+    if (text === null) continue;
+    for (const x of declaredNames(text)) if (wanted.has(x.name)) out.add(x.name);
   }
   return out;
 }

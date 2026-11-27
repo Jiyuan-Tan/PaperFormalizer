@@ -4,6 +4,13 @@ import path from "node:path";
 import { lakeLockChildEnv, leanWsChildEnv } from "../shared/build_mutex.js";
 import { CALL_TAG_ENV, haltIfStopping, isStopping, newCallTag, reapCallTag, registerChild } from "../shared/child_registry.js";
 
+/** The wall-clock cap of a gate's or promotion's Lean step (`lake build`, a scan, an axiom probe):
+ *  `PAPERFORMALIZER_VERIFY_MAX_MS`, default one hour, `0` none. One setting for every such step: a
+ *  step with its own fixed cap killed a large paper's promotion build that the setting allowed. */
+export function verifyMaxTotalMs(): number {
+  return Number(process.env.PAPERFORMALIZER_VERIFY_MAX_MS ?? 60 * 60 * 1000);
+}
+
 export interface SpawnWithTimeoutOpts {
   cwd?: string;
   env?: NodeJS.ProcessEnv;

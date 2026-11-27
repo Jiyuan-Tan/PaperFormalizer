@@ -177,10 +177,20 @@ case $cmd in
         touch "$tmp/.pf-complete"
         mv -T "$tmp" "$gen"
       fi
-      # the newest 3 generations stay (and this one); a workspace keeps its own links to older ones
-      keep=$(basename "$gen")
+      # the newest 3 generations stay (and this one); a workspace keeps its own links to older ones.
+      # (2026-11-27) so does one a promotion workspace in use is pinned to (its .pf-promo.flock held):
+      # its commit is prepared against the generation's files, hours of gates after the pin
+      keep=" $(basename "$gen") "
+      for lockf in "$(dirname "$gens")"/ws/*/.pf-promo.flock; do
+        [[ -e $lockf ]] || continue
+        flock -n "$lockf" true 2>/dev/null && continue
+        pinf=$(find "$(dirname "$lockf")" -maxdepth 4 -name .pf-gen -print -quit 2>/dev/null)
+        [[ -n $pinf ]] || continue
+        n=$(sed -n 's/^ *"gen": *\([0-9][0-9]*\).*/\1/p' "$pinf" | head -n 1)
+        [[ -n $n ]] && keep+="$n "
+      done
       { ls -1 "$gens" | grep -E '^[0-9]+$' || true; } | sort -n | head -n -3 | while read -r n; do
-        [[ $n == "$keep" ]] || rm -rf "${gens:?}/$n"
+        [[ $keep == *" $n "* ]] || rm -rf "${gens:?}/$n"
       done
       find "$gens" -maxdepth 1 -name '*.tmp.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true
     ) 9> "$gens/.lock"

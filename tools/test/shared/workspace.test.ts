@@ -2,7 +2,7 @@
 // and re-pinned idempotently, its build outputs hard links but for what Lake writes in place, the
 // pipeline's own lake calls taken there with no shared-tree lock, and a run without the switch as
 // before.
-import { execFile, execFileSync } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { existsSync, lstatSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
@@ -222,6 +222,22 @@ describe.skipIf(process.platform === "win32" || !haveTools)("lean workspaces", (
     expect(ino(g(5, ".lake/build/bin/candidate_scan"))).toBe(ino(g(3, ".lake/build/bin/candidate_scan")));
     expect(statSync(g(5, ".lake/build/bin/candidate_scan")).nlink).toBe(3);
     expect(readFileSync(g(5, ".lake/build/lib/lean/Toolkit/A.olean"), "utf8")).toBe("olean A\n");
+    // (2026-11-27) a promotion workspace in use (its .pf-promo.flock held) keeps the generation it is
+    // pinned to; let go, the next unpack prunes it
+    const promo = path.join(at, "ws", "r9.promo");
+    await put("tk/.pf-gen", JSON.stringify({ gen: 3, sig: "s" }, null, 2), promo);
+    await put(".pf-promo.flock", "", promo);
+    const holder = spawn("flock", [path.join(promo, ".pf-promo.flock"), "-c", "echo held; exec cat >/dev/null"], { stdio: ["pipe", "pipe", "ignore"] });
+    await new Promise<void>((resolve) => holder.stdout.on("data", (d: Buffer) => { if (d.toString().includes("held")) resolve(); }));
+    try {
+      for (const n of [6, 7]) unpack(n, 2);
+      expect((await readdir(gens)).filter((n) => /^\d+$/.test(n)).sort()).toEqual(["3", "5", "6", "7"]);
+    } finally {
+      holder.stdin.end();
+      await new Promise<void>((resolve) => { if (holder.exitCode !== null) resolve(); else holder.on("exit", () => resolve()); });
+    }
+    unpack(8, 2);
+    expect((await readdir(gens)).filter((n) => /^\d+$/.test(n)).sort()).toEqual(["6", "7", "8"]);
   });
 
   it("never lets a rebuild in the workspace reach the generation's files", async () => {
