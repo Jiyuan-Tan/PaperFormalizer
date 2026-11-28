@@ -372,8 +372,8 @@ export function paperModulePrefix(leanSubdir: string): string {
 }
 
 async function defaultExec(cmd: string, args: string[], opts: { cwd: string }) {
-  const { spawnWithInactivityTimeout, verifyMaxTotalMs } = await import("../workers/spawn.js");
-  const r = await spawnWithInactivityTimeout(cmd, args, { cwd: opts.cwd, env: process.env, inactivityTimeoutMs: 30 * 60_000, maxTotalMs: verifyMaxTotalMs() });
+  const { spawnWithInactivityTimeout, capOnly } = await import("../workers/spawn.js");
+  const r = await spawnWithInactivityTimeout(cmd, args, { cwd: opts.cwd, env: process.env, ...capOnly() });
   return { code: r.exitCode ?? 1, stdout: r.stdout, stderr: r.stderr };
 }
 

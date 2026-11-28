@@ -105,8 +105,8 @@ export function fingerprintRows(decls: readonly DeclFingerprint[]): [string, str
 export type FingerprintExec = (args: string[], cwd: string) => Promise<{ code: number | null; output: string; killed?: boolean }>;
 
 async function lakeExec(args: string[], cwd: string): Promise<{ code: number | null; output: string; killed?: boolean }> {
-  const { spawnWithInactivityTimeout, verifyMaxTotalMs } = await import("../workers/spawn.js");
-  const r = await spawnWithInactivityTimeout("lake", args, { cwd, env: process.env, inactivityTimeoutMs: 30 * 60_000, maxTotalMs: verifyMaxTotalMs() });
+  const { spawnWithInactivityTimeout, capOnly } = await import("../workers/spawn.js");
+  const r = await spawnWithInactivityTimeout("lake", args, { cwd, env: process.env, ...capOnly() });
   return { code: r.exitCode, output: `${r.stdout}\n${r.stderr}`, killed: r.killedDueToInactivity || r.killedDueToTotalTimeout };
 }
 

@@ -24,7 +24,7 @@ import { substrateStateExists } from "../substrate/state.js";
 import type { ToolkitConfig } from "../toolkit/config.js";
 import { declarationSpans, forbiddenLeanTokens } from "../toolkit/lean_source.js";
 import { loadLedger } from "../toolkit/ledger.js";
-import { spawnWithInactivityTimeout } from "../workers/spawn.js";
+import { capOnly, spawnWithInactivityTimeout } from "../workers/spawn.js";
 import { indexNameTable, nameProblems } from "./curator.js";
 import { proposalStudySlug, proposalsRunDir, type Decision, type Proposal } from "./schema.js";
 
@@ -208,7 +208,7 @@ async function lakeBuild(cfg: ToolkitConfig, module: string): Promise<{ ok: bool
   // (a layout that cannot be read: exclusive, as before — never a throw past the file's restore)
   const paper = await toolkitLayout(cfg.toolkitRoot).then((t) => unitOf(t, module), () => null);
   return withLakeBuildLock(cfg.toolkitRoot, async () => {
-    const r = await spawnWithInactivityTimeout("lake", ["build", module], { cwd: cfg.toolkitRoot, env: process.env, inactivityTimeoutMs: 20 * 60 * 1000 });
+    const r = await spawnWithInactivityTimeout("lake", ["build", module], { cwd: cfg.toolkitRoot, env: process.env, ...capOnly() });
     return { ok: r.exitCode === 0, log: [r.stdout, r.stderr].filter(Boolean).join("\n") };
   }, `corollary: lake build ${module}`, undefined, undefined, paper ? { papers: [paper] } : {});
 }

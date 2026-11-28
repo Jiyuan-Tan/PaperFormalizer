@@ -11,6 +11,14 @@ export function verifyMaxTotalMs(): number {
   return Number(process.env.PAPERFORMALIZER_VERIFY_MAX_MS ?? 60 * 60 * 1000);
 }
 
+/** The limits of a Lean build step: its wall-clock cap alone (`0` none), no separate silence limit.
+ *  `lake build` prints a line only when a module finishes, so one long module on a loaded node is
+ *  silent for longer than any fixed limit: a promotion gate whose paper had 51-minute modules was
+ *  killed after 30 silent minutes at job 4321 of 4914, with no error, whatever the cap allowed. */
+export function capOnly(maxTotalMs: number = verifyMaxTotalMs()): { inactivityTimeoutMs: number; maxTotalMs: number } {
+  return { inactivityTimeoutMs: maxTotalMs > 0 ? maxTotalMs : Infinity, maxTotalMs };
+}
+
 export interface SpawnWithTimeoutOpts {
   cwd?: string;
   env?: NodeJS.ProcessEnv;

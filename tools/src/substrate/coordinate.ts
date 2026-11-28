@@ -21,7 +21,7 @@ import { existsSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { withLakeBuildLock } from "../shared/build_mutex.js";
-import { spawnWithInactivityTimeout, verifyMaxTotalMs } from "../workers/spawn.js";
+import { capOnly, spawnWithInactivityTimeout } from "../workers/spawn.js";
 import { bashBinary } from "../local_config.js";
 import { MODELS } from "../models.js";
 import { claudeRoleModel } from "../claude_roles.js";
@@ -213,7 +213,7 @@ export const INDEX_STEP_SKIPPED =
 // --- Deterministic manifest apply (snapshot / verify / rollback) ---------------
 
 export interface CoordinateApplyDeps {
-  /** `timedOut` is set when the command was watchdog-killed (inactivity/liveness)
+  /** `timedOut` is set when the command was watchdog-killed (its time cap)
    *  rather than exiting on its own. A kill is NOT proof the step failed, so the
    *  caller escalates instead of rolling back proven work. */
   run: (cmd: string, cwd: string) => Promise<{ code: number; log: string; timedOut?: boolean }>;
@@ -230,13 +230,9 @@ export const realApplyDeps: CoordinateApplyDeps = {
       const env = { ...process.env };
       // Nested tsx subcommands open an IPC pipe under TMPDIR and collide on a per-run TMPDIR.
       delete env.TMPDIR;
-      // Inactivity bounds a SILENT hang; the wall-clock backstop bounds a step that spins
-      // while emitting output. `PAPERFORMALIZER_VERIFY_MAX_MS=0` disables the backstop. Both kinds
-      // surface as `timedOut` → escalate (preserve).
-      const maxTotalMs = verifyMaxTotalMs();
-      const r = await spawnWithInactivityTimeout(bashBinary(), ["-c", cmd], {
-        cwd, env, inactivityTimeoutMs: 30 * 60 * 1000, maxTotalMs,
-      });
+      // The wall-clock cap (`PAPERFORMALIZER_VERIFY_MAX_MS`, `0` none) bounds a hang and a spin alike;
+      // a kill surfaces as `timedOut` → escalate (preserve).
+      const r = await spawnWithInactivityTimeout(bashBinary(), ["-c", cmd], { cwd, env, ...capOnly() });
       const log = [r.stdout, r.stderr].filter(Boolean).join("\n");
       const timedOut =
         r.killedDueToInactivity || r.killedDueToLiveness != null || r.killedDueToTotalTimeout === true;

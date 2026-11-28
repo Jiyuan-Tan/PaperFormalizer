@@ -200,11 +200,11 @@ export type CommitOutcome =
  *  workers' shim), never a run's workspace. `code` null: killed (a time cap), no verdict. */
 export const COMMIT_LAKE = {
   run: async (cwd: string, args: string[], cap: { maxTotalMs?: number } = {}): Promise<{ code: number | null; out: string }> => {
-    const { spawnWithInactivityTimeout } = await import("../workers/spawn.js");
+    const { spawnWithInactivityTimeout, capOnly } = await import("../workers/spawn.js");
     const env: NodeJS.ProcessEnv = { ...process.env, PATH: (process.env.PATH ?? "").split(path.delimiter).filter((d) => path.resolve(d) !== LAKE_SHIM_DIR).join(path.delimiter) };
     delete env[LEAN_WS_ENV];
     const max = cap.maxTotalMs ?? 90 * 60_000;
-    const r = await withSharedTree(() => spawnWithInactivityTimeout("lake", args, { cwd, env, inactivityTimeoutMs: Math.min(30 * 60_000, max), maxTotalMs: max }));
+    const r = await withSharedTree(() => spawnWithInactivityTimeout("lake", args, { cwd, env, ...capOnly(max) }));
     const killed = r.killedDueToInactivity || r.killedDueToTotalTimeout === true || r.killedDueToLiveness != null || r.exitCode === null;
     return { code: killed ? null : r.exitCode, out: `${r.stdout}\n${r.stderr}` };
   },

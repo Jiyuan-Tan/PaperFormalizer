@@ -5,7 +5,7 @@ import { readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnWithInactivityTimeout } from "../src/workers/spawn.js";
+import { capOnly, spawnWithInactivityTimeout } from "../src/workers/spawn.js";
 import { bashBinary } from "../src/local_config.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -102,6 +102,23 @@ describe("spawnWithInactivityTimeout", () => {
     expect(r.killedDueToInactivity).toBe(false);
     // Fired near the 2s cap, NOT the 60s inactivity timeout.
     expect(Date.now() - start).toBeLessThan(20_000);
+  }, 30_000);
+
+  it("capOnly: a silent stretch is not killed, only the wall-clock cap ends the step", async () => {
+    // `lake build` is silent while one long module compiles; a separate silence limit killed a
+    // promotion gate's healthy paper build. Silent 1.5s under a 3s cap: it runs to the end.
+    const quiet = await spawnWithInactivityTimeout(bashBinary(), ["-c", "sleep 1.5; echo done"], capOnly(3_000));
+    expect(quiet.exitCode).toBe(0);
+    expect(quiet.killedDueToInactivity).toBe(false);
+    expect(quiet.stdout.trim()).toBe("done");
+    // a silent hang is still ended — by the cap
+    const hung = await spawnWithInactivityTimeout(bashBinary(), ["-c", "sleep 30"], capOnly(1_000));
+    expect(hung.killedDueToTotalTimeout).toBe(true);
+    expect(hung.killedDueToInactivity).toBe(false);
+    // cap 0 = none: no limit of either kind
+    expect(capOnly(0)).toEqual({ inactivityTimeoutMs: Infinity, maxTotalMs: 0 });
+    const free = await spawnWithInactivityTimeout(bashBinary(), ["-c", "sleep 0.5; echo ok"], capOnly(0));
+    expect(free.exitCode).toBe(0);
   }, 30_000);
 
   // (Linux: the call's leftovers are found by their environment in /proc)
