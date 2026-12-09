@@ -149,6 +149,14 @@ describe("runVerifyPipeline", () => {
     expect((await loadState(repoRoot, QID)).persist).toBe(true);
   });
 
+  it("--active-budget-hours latches onto a new run's state and is kept by a resume that does not give it", async () => {
+    const repoRoot = await tmpRepo();
+    await runVerifyPipeline({ ...baseArgs(repoRoot, newTrace()), persist: true, activeBudgetHours: 336, runFormalization: fakeFormalization(newTrace(), "2") });
+    expect((await loadState(repoRoot, QID)).active_budget_hours).toBe(336);
+    await runVerifyPipeline({ ...baseArgs(repoRoot, newTrace()), resume: true, runFormalization: fakeFormalization(newTrace(), "2") });
+    expect((await loadState(repoRoot, QID)).active_budget_hours).toBe(336);
+  });
+
   it("--from-stage V6 closes a pending F-stage rewind as refused, so the finished run asks nothing", async () => {
     const repoRoot = await tmpRepo();
     await runVerifyPipeline({ ...baseArgs(repoRoot, newTrace()), runFormalization: fakeFormalization(newTrace(), "2") });

@@ -36,6 +36,7 @@ describe("paperformalizer verify argument parsing", () => {
       fullAuto: false,
       persist: false,
       noPersist: false,
+      activeBudgetHours: null,
       deferProposals: false,
       dryRun: false,
       stop: false,
@@ -134,6 +135,7 @@ describe("paperformalizer verify argument parsing", () => {
       fullAuto: false,
       persist: false,
       noPersist: false,
+      activeBudgetHours: null,
       deferProposals: true,
       dryRun: true,
       stop: false,
@@ -230,5 +232,15 @@ describe("the entry of a run past its active-time budget", () => {
     const asked = parseVerifyArgsForTest(["paper.tex", "--toolkit", "/tk", "--slug", "paper_x", "--resume", "--clear-gate", "proof_loop_cap_hit", "--persist", "--full-auto"]);
     const entry = activeBudgetReportEntry(asked);
     expect(entry).toMatchObject({ resume: true, fromStage: "V6", stopAfter: null, clearGates: [], persist: true, fullAuto: true, slug: "paper_x" });
+  });
+});
+
+describe("verify --active-budget-hours", () => {
+  it("takes a positive number of hours, and refuses anything else", () => {
+    expect(parse(["paper.tex", "--active-budget-hours", "336"]).activeBudgetHours).toBe(336);
+    expect(parse(["paper.tex"]).activeBudgetHours).toBeNull();
+    expect(() => parse(["paper.tex", "--active-budget-hours", "0"])).toThrow(/positive number/);
+    expect(() => parse(["paper.tex", "--active-budget-hours", "two"])).toThrow(/positive number/);
+    expect(() => parse(["--stop", "--slug", "x", "--active-budget-hours", "3"])).toThrow(/--stop combines only/);
   });
 });

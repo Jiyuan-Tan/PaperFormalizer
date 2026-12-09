@@ -27,7 +27,7 @@ import { RUN_SLUG_ENV } from "../shared/lock_holds.js";
 export const USAGE =
   "Usage: paperformalizer verify <paper.tex|dir|archive> [--toolkit <path>] [--slug s] [--main relpath] " +
   "[--targets label,label] [--resume] " +
-  "[--from-stage <stage>] [--fresh-review] [--from-transcript] [--revise] [--stop-after <stage>] [--clear-gate <flag>]... [--defer-proposals] [--debug | --full-auto] [--persist | --no-persist] [--dry-run]\n" +
+  "[--from-stage <stage>] [--fresh-review] [--from-transcript] [--revise] [--stop-after <stage>] [--clear-gate <flag>]... [--defer-proposals] [--debug | --full-auto] [--persist | --no-persist] [--active-budget-hours <h>] [--dry-run]\n" +
   "  <paper.tex>: a .tex that includes files lying beside it is taken with its directory (the file the main one);\n" +
   "  one whose included .tex files are missing is refused — pass the paper's directory or an archive\n" +
   "  --defer-proposals: skip toolkit promotion round A (after F1); the paper's cited results stay assumptions\n" +
@@ -38,6 +38,8 @@ export const USAGE =
   "  the owner's review on the page\n" +
   "  --persist (kept across resumes): the owner wants the paper's theorems established, however long that takes: missing\n" +
   "  theory is built, and a report before F5 completes (--from-stage V6) is refused. --no-persist lifts it: the owner's alone\n" +
+  "  --active-budget-hours <h> (kept across resumes): the run's active time (its model calls, waits for anybody excluded)\n" +
+  "  is capped at <h> hours: at the cap the runner stops the run, and its next entry writes its report (V6)\n" +
   "  verify --stop --slug <s> [--toolkit <path>] (no other flag; the paper in place of --slug names the same run):\n" +
   "  stop the run's live runner and child processes recorded in runs/<slug>/logs/children.json — each pid only if\n" +
   "  its start time still matches — then clear the file\n" +
@@ -160,6 +162,8 @@ export interface VerifyArgs {
   /** `--persist` / `--no-persist`: the run may not end before its Lean is complete (`SharedState.persist`). */
   persist: boolean;
   noPersist: boolean;
+  /** `--active-budget-hours <h>`: the run's cap on its active hours (`SharedState.active_budget_hours`), latched. */
+  activeBudgetHours: number | null;
   /** `--defer-proposals`: skip toolkit promotion round A. */
   deferProposals: boolean;
   dryRun: boolean;
@@ -249,6 +253,9 @@ function parseVerifyArgs(argv: string[]): VerifyArgs {
   const slug = takeValue("--slug");
   const main = takeValue("--main");
   const targetsRaw = takeValue("--targets");
+  const activeBudgetRaw = takeValue("--active-budget-hours");
+  const activeBudgetHours = activeBudgetRaw === null ? null : Number(activeBudgetRaw);
+  if (activeBudgetHours !== null && !(Number.isFinite(activeBudgetHours) && activeBudgetHours > 0)) throw usageError(`--active-budget-hours needs a positive number of hours (got ${activeBudgetRaw}).`);
   const fromStageRaw = takeValue("--from-stage");
   const stopAfterRaw = takeValue("--stop-after");
   // The reason is free text and may start with anything but a dash.
@@ -356,7 +363,7 @@ function parseVerifyArgs(argv: string[]): VerifyArgs {
   }
 
   if (stop) {
-    const others = Object.entries({ resume, auto: autoFlag, debug, fullAuto, persist, noPersist, deferProposals, dryRun, freshReview, fromTranscript, revise, main, targets, fromStage, stopAfter, answers: answers.length > 0, clearGates: clearGates.length > 0 })
+    const others = Object.entries({ resume, auto: autoFlag, debug, fullAuto, persist, noPersist, deferProposals, dryRun, freshReview, fromTranscript, revise, main, targets, fromStage, stopAfter, activeBudgetHours, answers: answers.length > 0, clearGates: clearGates.length > 0 })
       .filter(([, v]) => v !== false && v !== null)
       .map(([k]) => k);
     if (others.length > 0) throw usageError(`--stop combines only with --toolkit and --slug (got ${others.join(", ")}).`);
@@ -375,7 +382,7 @@ function parseVerifyArgs(argv: string[]): VerifyArgs {
     if (fromStage || freshReview) throw usageError("--from-transcript already re-enters at a fresh V1.5; it does not combine with --from-stage or --fresh-review.");
     if (answers.length > 0) throw usageError(`--from-transcript clears every halt; it does not combine with ${answers.join(", ")}.`);
   }
-  return { input, toolkit, slug, main, targets, resume, fromStage, stopAfter, clearGates, freshReview, fromTranscript, revise, rejectRewind, clearPatchCap, acceptCap, acceptRepair, declineRepair, redoRepair, rejectFinding, addCondition, editReading, removeReading, umbrella, auto, debug, fullAuto, persist, noPersist, deferProposals, dryRun, stop };
+  return { input, toolkit, slug, main, targets, resume, fromStage, stopAfter, clearGates, freshReview, fromTranscript, revise, rejectRewind, clearPatchCap, acceptCap, acceptRepair, declineRepair, redoRepair, rejectFinding, addCondition, editReading, removeReading, umbrella, auto, debug, fullAuto, persist, noPersist, activeBudgetHours, deferProposals, dryRun, stop };
 }
 
 function stageIndex(stage: VerifyFromStage): number {
@@ -526,7 +533,8 @@ async function runVerifyLocked(
   const budget = given.dryRun ? null : await activeBudgetAtEntry(toolkit.toolkitRoot, qid);
   if (budget?.reached) console.log(`[paperformalizer] ${qid}: active-time budget reached (${budget.hours.toFixed(1)} h of ${budget.budget} h): this entry writes the run's report (V6).`);
   const parsed = budget?.reached ? activeBudgetReportEntry(given) : given;
-  const stopBudgetWatch = budget && !budget.reached ? startActiveBudgetWatch(toolkit.toolkitRoot, qid) : () => {};
+  // (a run this entry gives its budget — a new one among them, with no state yet — is watched too: the pipeline latches it)
+  const stopBudgetWatch = (budget && !budget.reached) || (!budget && given.activeBudgetHours !== null && !given.dryRun) ? startActiveBudgetWatch(toolkit.toolkitRoot, qid) : () => {};
   // From here every child is recorded, so `verify … --stop` can clean up after a crash.
   setChildrenFile(childrenPath(toolkit.toolkitRoot, qid));
   // The run's lock holds (and its workers', which inherit it) name it (`shared/lock_holds.ts`).
@@ -568,6 +576,7 @@ async function runVerifyLocked(
       ...(parsed.fullAuto ? { fullAuto: true } : {}),
       ...(parsed.persist ? { persist: true } : {}),
       ...(parsed.noPersist ? { noPersist: true } : {}),
+      ...(parsed.activeBudgetHours !== null ? { activeBudgetHours: parsed.activeBudgetHours } : {}),
       ...(parsed.deferProposals ? { deferProposals: true } : {}),
       dryRun: parsed.dryRun,
       freshReview: parsed.freshReview,

@@ -57,6 +57,9 @@ const fullAuto = args.includes("--full-auto") ? (args.splice(args.indexOf("--ful
 // --persist: the runs this job starts are started with `verify --persist` (the owner's: the run may not end
 // before its Lean is complete; missing theory is built). It is kept across resumes; a run started before keeps its own.
 const persist = args.includes("--persist") ? (args.splice(args.indexOf("--persist"), 1), true) : false;
+// --active-budget <h>: the runs this job starts are started with `verify --active-budget-hours <h>` (the owner's cap on
+// a run's active time; kept across resumes). A run started before keeps its own.
+const activeBudget = (() => { const i = args.indexOf("--active-budget"); if (i < 0) return null; const v = Number(args[i + 1]); args.splice(i, 2); if (!(v > 0)) { console.error("--active-budget needs a positive number of hours"); process.exit(64); } return v; })();
 const TOOLS = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const REPO = path.dirname(TOOLS);
 const localSandbox = (() => { try { return JSON.parse(readFileSync(path.join(TOOLS, "config", "local.json"), "utf8")).codexSandbox; } catch { return undefined; } })();
@@ -143,6 +146,19 @@ function startBudgetReport(slug) {
 /** The runs this job took; those of them now waiting for the owner; the one Codex conversation each keeps. */
 const followed = [];
 const waitingOwner = new Set();
+/** Runs the owner stopped on the page in this job (until they start them again there): never woken here. */
+const ownerStopped = new Set();
+/** A full-auto run the watch reports as waiting for the owner while nobody is asked anything — unfinished, no runner,
+ *  no request of the agent's open, no word of the owner's unread, not stopped by the owner or at its budget — waits
+ *  for its agent, not the owner: its halt went by unreported (12-09: the agent's resume re-presented the halt and the
+ *  runner exited within the agent's own turn, before the watch was armed again; the run sat idle for hours). The
+ *  agent is told, at most once per AGENT_WAIT_MS. Whether the run is that case. */
+/** How long one watch waits for something to act on (tests shorten it). */
+const WATCH_S = Math.max(1, Number(process.env.BATCH_ORCH_WATCH_S) || 600);
+const AGENT_WAIT_MS = Math.max(1_000, Number(process.env.BATCH_ORCH_AGENT_WAIT_MS) || 30 * 60_000);
+const agentWaitTold = new Map();
+const waitsForAgent = (slug) => readJson(path.join(runDir(slug), "state.json"))?.full_auto === true && !finished(slug) && !runnerHere(slug)
+  && !awaitsOwner(slug) && !ownerStopped.has(slug) && !existsSync(path.join(runDir(slug), "active_budget_reached.json"));
 const active = new Map();
 /** Runs not put back as the job ends (no run, or another live job holds it); runs given but not yet taken. */
 const held = new Set();
@@ -212,11 +228,13 @@ function takeStartRequest(slug) {
   if (!validStart(slug, req)) { log(`${slug}: start request not taken (not one the page makes for this run): ${JSON.stringify(req).slice(0, 300)}`); return true; }
   const runner = runnerHere(slug);
   if (req.kind === "stop") {
+    ownerStopped.add(slug);
     if (runner?.here && runner.pid > 0) { try { process.kill(runner.pid, "SIGTERM"); log(`${slug}: runner ${runner.pid} stopped, as the owner asked`); } catch { /* gone */ } }
     else log(`${slug}: stop asked, but no runner of it beats on this machine`);
     return true;
   }
   if (runner) { log(`${slug}: start request not taken: the run is running`); return true; }
+  ownerStopped.delete(slug);
   startCli(slug, req.argv, req.kind === "apply-promotion" ? `apply_${req.argv[3]}` : "resume");
   return true;
 }
@@ -331,7 +349,7 @@ setInterval(() => {
 async function follow({ slug, source, main }) {
   if (!existsSync(path.join(runDir(slug), "state.json"))) {
     if (!source) { log(`${slug}: no run and no source given — left`); return "held"; }
-    startCli(slug, ["verify", source, "--toolkit", toolkit, "--slug", slug, ...(main ? ["--main", main] : []), ...(fullAuto ? ["--full-auto"] : []), ...(persist ? ["--persist"] : [])], "start");
+    startCli(slug, ["verify", source, "--toolkit", toolkit, "--slug", slug, ...(main ? ["--main", main] : []), ...(fullAuto ? ["--full-auto"] : []), ...(persist ? ["--persist"] : []), ...(activeBudget ? ["--active-budget-hours", String(activeBudget)] : [])], "start");
   } else {
     enqueue(slug, "The driver attached this job to the run (session start): act on the run as it stands — a halt already waiting is yours now; a run at rest that waits for nobody, resume it.");
   }
@@ -373,7 +391,7 @@ async function follow({ slug, source, main }) {
     // on file (a message, a start request, the blocking TODO items, what the page cannot draw), and the agent ended
     // its turn before it (a resume it started beats by then). One that waits for the owner is watched as any other.
     const look = finished(slug) && !awaitsOwner(slug) && !runnerHere(slug);
-    const { code, out } = await watchOnce(slug, known, look ? 5 : 600);
+    const { code, out } = await watchOnce(slug, known, look ? 5 : WATCH_S);
     if (Date.now() >= deadline || stopReason) break;
     try { known = new Set(JSON.parse(readFileSync(path.join(scratch, `${slug}.json`), "utf8"))); rmSync(path.join(scratch, `${slug}.json`)); } catch { /* none named */ }
     // stopped at its active-time budget: its report is the driver's to start, not an event for the agent
@@ -387,6 +405,17 @@ async function follow({ slug, source, main }) {
     heldSince = 0;
     if (code === 64 || code === 66) { log(`${slug}: not followed any more — ${out.split("\n")[0]}`); return "held"; }
     // a run waiting for the owner needs no resources: it does not count among the runs at work
+    if (code === 2 && /waiting for the owner/.test(out) && waitsForAgent(slug)) {
+      waitingOwner.delete(slug);
+      if (Date.now() - (agentWaitTold.get(slug) ?? 0) >= AGENT_WAIT_MS && !busy(slug)) {
+        agentWaitTold.set(slug, Date.now());
+        quiet.delete(slug);
+        log(`${slug}: halted, nothing running, nobody asked — the agent is told (full-auto)`);
+        enqueue(slug, `[orch] ${slug}: the run is halted and nothing is running, and nobody is asked anything — its halt went by unreported (the runner exited while no watch was armed, e.g. within your last turn). This is a full-auto run: the halt is yours. Act on it as at a runner exit: read where the run stands, decide what is yours to decide (record it with \`decided\`), and resume it; ask the owner (--owner-only) only what they alone can give.`);
+        while (!stopReason && Date.now() < deadline && busy(slug)) await sleep(2_000);
+      }
+      continue;
+    }
     if (code === 2 && /waiting for the owner/.test(out)) waitingOwner.add(slug); else waitingOwner.delete(slug);
     if (code === 2) quiet.add(slug); else quiet.delete(slug);
     // this job's watch holds the run now: the blocking items are told at the next watch (a look, not quiet)

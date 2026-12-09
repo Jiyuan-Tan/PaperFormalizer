@@ -88,6 +88,10 @@ process.exit(${code});
     exited(spawn(process.execPath, [path.join(SCRIPTS, "batch_orch.mjs"), "--toolkit", root, "--queue", queue, "--runs", "1", "--sandbox", "read-only", ...extra], {
       env: { ...process.env, PAPERFORMALIZER_TEST_CODEX_MOCK: path.join(codexDir, "codex.cjs"), PAPERFORMALIZER_ORCH_TICK_MS: "200", PAPERFORMALIZER_LEAN_LOCAL_ROOT: path.join(root, "local") },
     }));
+  const driverEnv = (root: string, queue: string, codexDir: string, env: Record<string, string>, ...extra: string[]) =>
+    exited(spawn(process.execPath, [path.join(SCRIPTS, "batch_orch.mjs"), "--toolkit", root, "--queue", queue, "--runs", "1", "--sandbox", "read-only", ...extra], {
+      env: { ...process.env, PAPERFORMALIZER_TEST_CODEX_MOCK: path.join(codexDir, "codex.cjs"), PAPERFORMALIZER_ORCH_TICK_MS: "200", PAPERFORMALIZER_LEAN_LOCAL_ROOT: path.join(root, "local"), ...env },
+    }));
   /** The run's workspaces on this machine (`<root>/local/ws/`: its own, its promotion's, a study's), and the toolkit's config. */
   const workspaces = (root: string, slug: string) => {
     writeFileSync(path.join(root, "paperformalizer.json"), JSON.stringify(TOOLKIT_JSON));
@@ -227,6 +231,39 @@ process.exit(${code});
     expect(existsSync(path.join(run, "logs", "workspace_released.json"))).toBe(false);
     expect(left()).toEqual(["r1", "r1.promo", "study_r1__b-x.promo"]);
   }, 60_000);
+
+  it("tells the agent of a full-auto run halted with nothing running and nobody asked (its halt went by unreported), at most once per wait — not a run that is not full-auto", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "tc-batch-"));
+    workspaces(root, "fa");
+    const run = run1(root, "fa", "formalization");
+    const state = JSON.parse(readFileSync(path.join(run, "state.json"), "utf8"));
+    writeFileSync(path.join(run, "state.json"), JSON.stringify({ ...state, full_auto: true }));
+    const queue = path.join(root, "queue.txt");
+    writeFileSync(queue, "fa\n");
+    const codex = fakeCodex([]);
+    const env = { BATCH_ORCH_WATCH_S: "1", BATCH_ORCH_AGENT_WAIT_MS: "4000" };
+    const r = await driverEnv(root, queue, codex, env, "--hours", "0.004", "--grace-min", "0");
+    expect(r.code).toBe(75);
+    const prompts = readFileSync(path.join(codex, "prompt"), "utf8");
+    expect(prompts).toContain("session start");
+    expect(prompts).toContain("fa: the run is halted and nothing is running, and nobody is asked anything");
+    const told = r.out.split("\n").filter((l) => l.includes("fa: halted, nothing running, nobody asked"));
+    // ~14 s of job: told more than once, but not at every 1-s watch
+    expect(told.length).toBeGreaterThanOrEqual(2);
+    expect(told.length).toBeLessThanOrEqual(4);
+
+    // the same run, not full-auto: it waits for the owner, and only the session start reaches the agent
+    const root2 = mkdtempSync(path.join(tmpdir(), "tc-batch-"));
+    workspaces(root2, "nf");
+    run1(root2, "nf", "formalization");
+    const queue2 = path.join(root2, "queue.txt");
+    writeFileSync(queue2, "nf\n");
+    const codex2 = fakeCodex([]);
+    const r2 = await driverEnv(root2, queue2, codex2, env, "--hours", "0.002", "--grace-min", "0");
+    expect(r2.code).toBe(75);
+    expect(r2.out).not.toContain("nobody asked");
+    expect(calls(codex2)).toHaveLength(1);
+  }, 90_000);
 
   it("signalled, puts its unfinished runs back in the queue before waiting for its agents (a requeue's SIGKILL comes 30 s on)", async () => {
     const root = mkdtempSync(path.join(tmpdir(), "tc-batch-"));

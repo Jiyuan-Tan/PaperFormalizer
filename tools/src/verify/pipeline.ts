@@ -173,6 +173,8 @@ export interface VerifyPipelineArgs {
   persist?: boolean;
   /** `--no-persist`: lifts `state.persist`, the owner's alone. */
   noPersist?: boolean;
+  /** `--active-budget-hours <h>`: latched onto `state.active_budget_hours` (the runner stops the run at it). */
+  activeBudgetHours?: number;
   /** The run has used its active-time budget (`shared/active_time.ts`): the entry is its report (V6),
    *  which `--persist` does not refuse. Set by the CLI, never by a flag. */
   activeBudgetReached?: boolean;
@@ -551,6 +553,8 @@ export async function runVerifyPipeline(given: VerifyPipelineArgs): Promise<Veri
   // `--persist` latches too: from here on the run may not end before its Lean is complete; `--no-persist` lifts it.
   if (args.persist && state.persist !== true) { state.persist = true; await saveState(repoRoot, qid, state); }
   if (args.noPersist && state.persist === true) { state.persist = false; await saveState(repoRoot, qid, state); }
+  // `--active-budget-hours` latches too (the owner's cap on the run's active time, `shared/active_time.ts`)
+  if (args.activeBudgetHours !== undefined && state.active_budget_hours !== args.activeBudgetHours) { state.active_budget_hours = args.activeBudgetHours; await saveState(repoRoot, qid, state); }
   // `--debug` (`auto: false`) latches too: auto mode stays off for the run. A full-auto run is never in debug mode.
   if (args.auto === false && state.debug_mode !== true) {
     if (state.full_auto === true) log("--debug ignored: this run is in full auto, which it keeps across resumes");
