@@ -416,7 +416,11 @@ async function follow({ slug, source, main }) {
       }
       continue;
     }
-    if (code === 2 && /waiting for the owner/.test(out)) waitingOwner.add(slug); else waitingOwner.delete(slug);
+    // (12-09: a run this job just started has no state.json during its Lean warm-up, and its watch reads as waiting for
+    // the owner: it was not counted at work, and a job on a queue took one paper more per such start. A run with no
+    // state yet, or whose runner beats, is at work.)
+    if (code === 2 && /waiting for the owner/.test(out) && existsSync(path.join(runDir(slug), "state.json")) && !runnerHere(slug)) waitingOwner.add(slug);
+    else waitingOwner.delete(slug);
     if (code === 2) quiet.add(slug); else quiet.delete(slug);
     // this job's watch holds the run now: the blocking items are told at the next watch (a look, not quiet)
     if (retell !== null) {
