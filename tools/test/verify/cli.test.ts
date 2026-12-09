@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { FROM_STAGE_USAGE } from "../../src/constants.js";
-import { deriveVerifyQid, parseVerifyArgsForTest, USAGE } from "../../src/verify/cli.js";
+import { activeBudgetReportEntry, deriveVerifyQid, parseVerifyArgsForTest, USAGE } from "../../src/verify/cli.js";
 import { dryRunLeftover } from "../../src/verify/dry_run.js";
 
 const parse = parseVerifyArgsForTest;
@@ -222,5 +222,13 @@ describe("verify run id (the plain slug)", () => {
     expect(deriveVerifyQid("x.tex", "../../etc/passwd")).toBe("etc_passwd");
     expect(() => deriveVerifyQid("/papers/....", null)).toThrow(/Cannot derive a run slug/);
     expect(() => deriveVerifyQid("x.tex", "!!!")).toThrow(/Cannot derive a run slug/);
+  });
+});
+
+describe("the entry of a run past its active-time budget", () => {
+  it("is its report (V6), whatever the invocation asked", () => {
+    const asked = parseVerifyArgsForTest(["paper.tex", "--toolkit", "/tk", "--slug", "paper_x", "--resume", "--clear-gate", "proof_loop_cap_hit", "--persist", "--full-auto"]);
+    const entry = activeBudgetReportEntry(asked);
+    expect(entry).toMatchObject({ resume: true, fromStage: "V6", stopAfter: null, clearGates: [], persist: true, fullAuto: true, slug: "paper_x" });
   });
 });

@@ -139,6 +139,16 @@ describe("runVerifyPipeline", () => {
     expect((await loadState(repoRoot, QID)).persist).toBe(false);
   });
 
+  it("a run that used its active-time budget writes its report under --persist, which keeps the flag", async () => {
+    const repoRoot = await tmpRepo();
+    await runVerifyPipeline({ ...baseArgs(repoRoot, newTrace()), persist: true, runFormalization: fakeFormalization(newTrace(), "2") });
+    const trace = newTrace();
+    const ended = await runVerifyPipeline({ ...baseArgs(repoRoot, trace), resume: true, fromStage: "V6", activeBudgetReached: true });
+    expect(trace.stages.some((x) => x.startsWith("V6"))).toBe(true);
+    expect(ended.phase).toBe("done");
+    expect((await loadState(repoRoot, QID)).persist).toBe(true);
+  });
+
   it("--from-stage V6 closes a pending F-stage rewind as refused, so the finished run asks nothing", async () => {
     const repoRoot = await tmpRepo();
     await runVerifyPipeline({ ...baseArgs(repoRoot, newTrace()), runFormalization: fakeFormalization(newTrace(), "2") });

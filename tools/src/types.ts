@@ -187,6 +187,13 @@ export interface SharedState {
    * (the owner's alone) lifts it.
    */
   persist?: boolean;
+  /**
+   * The owner's cap on the run's ACTIVE hours — the union of its model calls' intervals, its studies'
+   * included (`shared/active_time.ts`); waits count not at all, and hours before the cap was set count.
+   * At the cap the runner stops the run, and any later entry writes its report (V6), `persist`
+   * notwithstanding. Set by the owner only (`scripts/set_active_budget.ts`).
+   */
+  active_budget_hours?: number | null;
   /** The CLI that runs this run's claude roles, recorded at the run's first decision and kept by
    *  a resume unless an explicit setting says otherwise (`claude_roles.ts`). */
   claude_roles?: "claude" | "codex";

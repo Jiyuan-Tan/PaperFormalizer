@@ -173,6 +173,9 @@ export interface VerifyPipelineArgs {
   persist?: boolean;
   /** `--no-persist`: lifts `state.persist`, the owner's alone. */
   noPersist?: boolean;
+  /** The run has used its active-time budget (`shared/active_time.ts`): the entry is its report (V6),
+   *  which `--persist` does not refuse. Set by the CLI, never by a flag. */
+  activeBudgetReached?: boolean;
   dryRun: boolean;
   /** `--clear-gate <flag>` values (with `--resume`): each cap gate is cleared as the run is entered. */
   clearGates?: string[];
@@ -318,7 +321,7 @@ function envStopAfter(): StageHaltId | null {
 }
 
 /** The cursor of a run whose Lean is complete: past these a report is not an early one (`--persist`). */
-const LEAN_COMPLETE_STAGES: ReadonlySet<string> = new Set(["5", "V6"]);
+export const LEAN_COMPLETE_STAGES: ReadonlySet<string> = new Set(["5", "V6"]);
 
 /**
  * Drive a verify run to its next stopping point: `done` / `failed`, an F-stage
@@ -452,7 +455,7 @@ export async function runVerifyPipeline(given: VerifyPipelineArgs): Promise<Veri
     if (!args.revise && args.fromStage && args.fromStage !== "V1" && revisionOpen(state.verify)) {
       throw new Error(`--from-stage ${args.fromStage} is refused, nothing changed: ${state.verify!.revision!.in_place ? "the fix in place of the source" : `the revision of version ${state.verify!.revision!.from_version}`} has not been read by V1 yet — continue it with --resume (or --from-stage V1).`);
     }
-    if (args.fromStage === "V6" && !args.noPersist && (args.persist || state.persist === true) && !LEAN_COMPLETE_STAGES.has(state.stage_completed)) {
+    if (args.fromStage === "V6" && !args.noPersist && !args.activeBudgetReached && (args.persist || state.persist === true) && !LEAN_COMPLETE_STAGES.has(state.stage_completed)) {
       throw new Error(
         `--from-stage V6 is refused, nothing changed: this run is on --persist (the owner wants its theorems established, however long that takes) and its Lean is unfinished (last stage completed: ${formatStageLabel(state.stage_completed)}). ` +
           "Missing machinery is work to do: look for a proof route that avoids it, else build it, and go on. Only the owner lifts this: ask them (`orch.mjs ask --owner-only`), and on their yes `--resume --no-persist`.",

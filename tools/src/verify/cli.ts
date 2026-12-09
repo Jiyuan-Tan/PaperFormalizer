@@ -17,7 +17,8 @@ import { dryRunLeftover, dryRunRefusal } from "./dry_run.js";
 import { clearSharedLeanLspUrl, setSharedLeanLspUrl, sharedLeanLspUrl } from "../shared/shared_lean_lsp_env.js";
 import { loadToolkitConfig } from "../toolkit/config.js";
 import { assertToolkitLakefile } from "../toolkit/lakefile.js";
-import { runVerifyPipeline } from "./pipeline.js";
+import { LEAN_COMPLETE_STAGES, runVerifyPipeline } from "./pipeline.js";
+import { ACTIVE_BUDGET_CHECK_MS, ACTIVE_BUDGET_MARKER, activeBudgetReached } from "../shared/active_time.js";
 import { haltAnswerConflict, haltAnswerFlags, type HaltAnswers } from "./weakening.js";
 import { FROM_STAGE_USAGE, fromStageRefusal, STAGE_HALT_IDS, STOP_AFTER_USAGE, stopAfterRefusal, type StageHaltId } from "../constants.js";
 import { warmUpLeanOrThrow } from "../shared/lean_warmup.js";
@@ -466,11 +467,66 @@ export async function releaseDoneRun(toolkitRoot: string, qid: string): Promise<
   }
 }
 
+/**
+ * The owner's active-time budget at a run's entry (`shared/active_time.ts`): null when the run has none,
+ * its Lean is complete (what is left is the report and the toolkit's rounds) or it is finished.
+ */
+async function activeBudgetAtEntry(toolkitRoot: string, qid: string): Promise<{ reached: boolean; hours: number; budget: number } | null> {
+  if (!existsSync(statePath(toolkitRoot, qid))) return null;
+  const state = await loadState(toolkitRoot, qid);
+  if (LEAN_COMPLETE_STAGES.has(String(state.stage_completed)) || ["done", "failed"].includes(state.verify?.phase ?? "")) return null;
+  return activeBudgetReached(toolkitRoot, qid, state);
+}
+
+/** The entry of a run that has used its budget: its report (V6), and nothing else the invocation asked. */
+export function activeBudgetReportEntry(parsed: ReturnType<typeof parseVerifyArgs>): ReturnType<typeof parseVerifyArgs> {
+  return {
+    ...parsed, resume: true, fromStage: "V6", stopAfter: null, clearGates: [], freshReview: false, fromTranscript: false, revise: false,
+    rejectRewind: null, clearPatchCap: false, acceptCap: false, acceptRepair: false, declineRepair: null, redoRepair: null, rejectFinding: null,
+    addCondition: null, editReading: null, removeReading: null, umbrella: null,
+  };
+}
+
+/**
+ * Watch a running run's active time; where it reaches the budget, record it (`ACTIVE_BUDGET_MARKER`) and
+ * stop the runner as `verify --stop` does (SIGTERM: its workers are stopped with it). The next entry writes
+ * the report (a batch driver makes it at once). The watch ends by itself once the run's Lean is complete.
+ */
+function startActiveBudgetWatch(toolkitRoot: string, qid: string): () => void {
+  const timer = setInterval(() => {
+    void (async () => {
+      try {
+        const state = await loadState(toolkitRoot, qid);
+        if (LEAN_COMPLETE_STAGES.has(String(state.stage_completed))) { clearInterval(timer); return; }
+        const b = activeBudgetReached(toolkitRoot, qid, state);
+        if (!b?.reached) return;
+        clearInterval(timer);
+        const { writeJsonAtomic } = await import("../shared/json_atomic.js");
+        await writeJsonAtomic(path.join(verifyRunDir(toolkitRoot, qid), ACTIVE_BUDGET_MARKER), {
+          at: new Date().toISOString(), hours: b.hours, budget: b.budget, stage_completed: state.stage_completed, phase: state.verify?.phase ?? null,
+        });
+        console.log(`[paperformalizer] ${qid}: active-time budget reached (${b.hours.toFixed(1)} h of ${b.budget} h): stopping the run; its next entry writes its report.`);
+        process.kill(process.pid, "SIGTERM");
+      } catch (err) {
+        console.log(`[paperformalizer] ${qid}: active-time check failed (${err instanceof Error ? err.message : String(err)}); trying again later`);
+      }
+    })();
+  }, ACTIVE_BUDGET_CHECK_MS);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
 async function runVerifyLocked(
-  parsed: ReturnType<typeof parseVerifyArgs>,
+  given: ReturnType<typeof parseVerifyArgs>,
   toolkit: ReturnType<typeof loadToolkitConfig>,
   qid: string,
 ): Promise<void> {
+  // The owner's active-time budget: a run that has used it writes its report, whatever this entry asked;
+  // one still under it is watched while it runs.
+  const budget = given.dryRun ? null : await activeBudgetAtEntry(toolkit.toolkitRoot, qid);
+  if (budget?.reached) console.log(`[paperformalizer] ${qid}: active-time budget reached (${budget.hours.toFixed(1)} h of ${budget.budget} h): this entry writes the run's report (V6).`);
+  const parsed = budget?.reached ? activeBudgetReportEntry(given) : given;
+  const stopBudgetWatch = budget && !budget.reached ? startActiveBudgetWatch(toolkit.toolkitRoot, qid) : () => {};
   // From here every child is recorded, so `verify … --stop` can clean up after a crash.
   setChildrenFile(childrenPath(toolkit.toolkitRoot, qid));
   // The run's lock holds (and its workers', which inherit it) name it (`shared/lock_holds.ts`).
@@ -529,12 +585,14 @@ async function runVerifyLocked(
       ...(parsed.editReading ? { editReading: parsed.editReading } : {}),
       ...(parsed.removeReading ? { removeReading: parsed.removeReading } : {}),
       ...(parsed.umbrella ? { umbrella: parsed.umbrella } : {}),
+      ...(budget?.reached ? { activeBudgetReached: true } : {}),
     });
     console.log(
       `PaperFormalizer verify ${parsed.dryRun ? "dry-run " : ""}${qid} finished in phase ${verify.phase}.`,
     );
     if (parsed.dryRun) console.log(dryRunLeftover(verifyRunDir(toolkit.toolkitRoot, qid)));
   } finally {
+    stopBudgetWatch();
     if (ownsSharedLeanLsp && shared) {
       try {
         await shared.stop();

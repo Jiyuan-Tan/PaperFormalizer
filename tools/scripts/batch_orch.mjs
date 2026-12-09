@@ -123,6 +123,22 @@ const runnerHere = (slug) => {
     return { pid: Number(fields[0]), here: tok("host") === os.hostname() };
   } catch { return null; }
 };
+/** A run whose runner stopped it at the owner's active-time budget (`active_budget_reached.json`,
+ *  src/shared/active_time.ts), unfinished, with no runner left: its report (the next entry is V6) is started
+ *  here, not left to its agent — at most once per 30 min. Whether the run is that case. */
+const budgetReportAt = new Map();
+function startBudgetReport(slug) {
+  if (!existsSync(path.join(runDir(slug), "active_budget_reached.json")) || finished(slug)) return false;
+  const r = runnerHere(slug);
+  if (r && !r.here) return false;
+  if (r?.pid > 0) { try { process.kill(r.pid, 0); return false; } catch { /* its runner is gone */ } }
+  if (Date.now() - (budgetReportAt.get(slug) ?? 0) < 30 * 60_000) return true;
+  const source = readJson(path.join(runDir(slug), "state.json"))?.verify?.source?.input;
+  if (!source) return false;
+  budgetReportAt.set(slug, Date.now());
+  startCli(slug, ["verify", source, "--toolkit", toolkit, "--slug", slug, "--resume"], "budget_report");
+  return true;
+}
 
 /** The runs this job took; those of them now waiting for the owner; the one Codex conversation each keeps. */
 const followed = [];
@@ -360,6 +376,8 @@ async function follow({ slug, source, main }) {
     const { code, out } = await watchOnce(slug, known, look ? 5 : 600);
     if (Date.now() >= deadline || stopReason) break;
     try { known = new Set(JSON.parse(readFileSync(path.join(scratch, `${slug}.json`), "utf8"))); rmSync(path.join(scratch, `${slug}.json`)); } catch { /* none named */ }
+    // stopped at its active-time budget: its report is the driver's to start, not an event for the agent
+    if (startBudgetReport(slug)) { await sleep(60_000); continue; }
     if (code === 3) {
       // another live session holds it — or a job that died, whose record lapses within half an hour
       if (!heldSince) { heldSince = Date.now(); log(`${slug}: held by another session — waiting for its record to lapse`); }

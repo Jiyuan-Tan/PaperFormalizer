@@ -83,6 +83,8 @@ export const stateSchema = z
     full_auto: z.boolean().default(false),
     // `--persist`: the run may not end before its Lean is complete (see SharedState.persist).
     persist: z.boolean().default(false),
+    // The owner's cap on the run's ACTIVE hours (see SharedState.active_budget_hours); null: none.
+    active_budget_hours: z.number().positive().nullable().optional(),
     // The CLI that runs this run's claude roles, recorded at its first decision (`claude_roles.ts`).
     claude_roles: z.enum(["claude", "codex"]).optional(),
     flags: z.object({
