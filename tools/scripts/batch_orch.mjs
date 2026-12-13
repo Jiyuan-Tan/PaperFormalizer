@@ -25,7 +25,8 @@
 // is left to it (after 35 min, the time a dead job's record takes to lapse). When --hours is
 // nearly spent (--grace-min before it, default 20), or the job is signalled, the driver stops its agents and
 // the runners it reaches on this machine (SIGTERM: each stops its own workers), puts the unfinished runs
-// back at the head of the queue, detaches and exits 75 — a job script may submit the next job on it;
+// back at the head of the queue (a run named in <queue>.late, one slug per line, at the head of the late
+// ones instead: just before the first of them in the queue, or at its end), detaches and exits 75 — a job script may submit the next job on it;
 // it exits 0 when nothing is left. A spent Codex account (an agent's error: its usage
 // limit, a plan without the model, or three rate-limit errors within an hour) stops the job the same way
 // but exits 76: no successor, and the reason is appended to <queue>.stopped. The agents and runs get this
@@ -510,14 +511,25 @@ const claim = () => withQueue((lines) => {
   }
   return { lines, value: null };
 });
+/** The runs of <queue>.late (one slug per line, `#` comments): they wait behind the others of the queue. */
+function lateRuns() {
+  try { return new Set(readFileSync(`${queueFile}.late`, "utf8").split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#"))); }
+  catch { return new Set(); }
+}
 /** Runs not settled, put back at the head of the queue for the next job (one already there is not repeated);
- *  when the queue cannot be written, into <queue>.orphans. */
+ *  a late run (`lateRuns`) at the head of the late ones (2026-12-13: a stopped job's hard papers went back ahead
+ *  of the medium ones the owner wants first); when the queue cannot be written, into <queue>.orphans. */
 function giveBack(entries) {
   if (!entries.length) return;
   try {
     withQueue((lines) => {
       const there = new Set(lines.filter(isEntry).map((l) => entryOf(l)?.slug));
-      return { lines: [...entries.filter((e) => !there.has(e.slug)).map(lineOf), ...lines], value: null };
+      const late = lateRuns();
+      const add = entries.filter((e) => !there.has(e.slug));
+      let at = lines.findIndex((l) => isEntry(l) && late.has(entryOf(l)?.slug));
+      if (at < 0) { at = lines.length; while (at > 0 && lines[at - 1].trim() === "") at--; }
+      return { lines: [...add.filter((e) => !late.has(e.slug)).map(lineOf), ...lines.slice(0, at),
+                       ...add.filter((e) => late.has(e.slug)).map(lineOf), ...lines.slice(at)], value: null };
     });
   } catch (e) {
     appendFileSync(`${queueFile}.orphans`, entries.map(lineOf).join("\n") + "\n");

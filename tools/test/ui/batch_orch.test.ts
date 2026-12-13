@@ -310,4 +310,15 @@ setTimeout(() => process.exit(0), 120_000);
     // detached as it ended: the page shows no job attached
     expect(existsSync(path.join(root, "runs", "s1", "orch.json"))).toBe(false);
   }, 60_000);
+
+  it("puts a run named in <queue>.late back at the head of the late ones, behind the others", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "tc-batch-"));
+    run1(root, "h1", "v1_5");
+    const queue = path.join(root, "queue.txt");
+    writeFileSync(queue, "h1\n# medium\nm1=/papers/m1\n# hard\nh2=/papers/h2\n");
+    writeFileSync(`${queue}.late`, "# hard\nh1\nh2\n");
+    const r = await driver(root, queue, fakeCodex([{ type: "turn.failed", error: { message: "You have hit your usage limit." } }], 1));
+    expect(r.code).toBe(76);
+    expect(readFileSync(queue, "utf8")).toBe("# medium\nm1=/papers/m1\n# hard\nh1\nh2=/papers/h2\n");
+  }, 60_000);
 });
