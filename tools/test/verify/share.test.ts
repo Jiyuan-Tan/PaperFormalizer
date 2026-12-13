@@ -105,7 +105,8 @@ describe("share: what is sent, and how", () => {
       await rm(path.join(bundle, rel));
       return r;
     };
-    expect(await only(".env", "TOKEN=1")).toBe('cannot share a_paper: ".env": a dotfile is not part of a bundle');
+    // a dotfile came with a source that is a git checkout: the refusal says how to write the bundle again
+    expect(await only(".env", "TOKEN=1")).toBe('cannot share a_paper: ".env": a dotfile is not part of a bundle\nThe bundle was written by an earlier version, which copied the paper\'s dotfiles into it — write it again with `paperformalizer report a_paper`');
     expect(await only("x.html")).toMatch(/^cannot share a_paper: the registry would refuse the bundle:\n {2}- "x\.html": outside the layout of a paper folder\n {2}- "x\.html": a \.html file is not part of a bundle$/);
     expect(await only("NOTES.md")).toBe('cannot share a_paper: "NOTES.md": outside the layout of a paper folder');
     expect(await only("lean/Extra.lean")).toBe('cannot share a_paper: "lean/Extra.lean": not named by the seal');

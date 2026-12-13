@@ -125,6 +125,12 @@ export interface BundleResult {
   todo: TodoItem[];
 }
 
+/** What a copy of the folder `root` into the bundle takes: all of it but a dotfile or dot-folder. The
+ *  registry takes none (`share` refuses them), and the seal would name what it then refuses: a source
+ *  that is a git checkout brings its `.git/` and `.gitignore`. `cp` asks of `root` too, whose own name
+ *  is not copied. */
+const bundled = (root: string) => (src: string): boolean => src === root || !path.basename(src).startsWith(".");
+
 /** The regular files under `dir`, by path from it. A link is refused: the bundle holds regular
  *  files only (copies are dereferenced), so one met here would be a file the seal cannot name. */
 async function walk(dir: string, skip: (rel: string, isDir: boolean) => boolean, rel = ""): Promise<string[]> {
@@ -207,7 +213,7 @@ async function writePaper(a: BundleArgs, dir: string, log: (m: string) => void):
   const src = path.join(a.runDir, "source");
   const paper = path.join(dir, PAPER_DIR);
   // a link in the source (a shared bibliography, a figure) becomes the file itself: the seal hashes it
-  await cp(src, paper, { recursive: true, dereference: true });
+  await cp(src, paper, { recursive: true, dereference: true, filter: bundled(src) });
   const { files: source, enc } = await readSourceTex(src, a.mainFile, a.input.envs);
   // The run read the paper with its authors' note macros read away: a correction replaces text it was
   // shown, so a file that held such a macro is written as it was read (a wrapper is never left half).
@@ -387,7 +393,8 @@ async function writeLean(a: BundleArgs, dir: string, names: Record<string, strin
   if (!existsSync(from)) return null;
   const lean = path.join(dir, "lean");
   const rel = a.leanSubdir;
-  const files = (await walk(from, (r, isDir) => (isDir ? path.basename(r) === "tmp" || path.basename(r).startsWith(".") : !r.endsWith(".lean"))));
+  // (a dotfile is no module: `._Basic.lean`, macOS's companion of a file copied to another disk)
+  const files = await walk(from, (r, isDir) => path.basename(r).startsWith(".") || (isDir ? path.basename(r) === "tmp" : !r.endsWith(".lean")));
   const tags = new Map<string, NodeTag>();
   /** Every module written, with its header. */
   const written = new Map<string, { module: boolean; imports: string[] }>();
@@ -464,7 +471,7 @@ async function writeLean(a: BundleArgs, dir: string, names: Record<string, strin
   const requires = planRequires({ catalog, roots: external.keys(), toolkit: own, toolkitRoot: a.toolkitRoot, libraryRoot: a.libraryRoot ?? repoRoot(), manifest: new Map(manifest.flatMap((p) => (p.rev ? [[p.name, p.rev] as const] : []))) });
   const todo: TodoItem[] = [];
   for (const r of requires.filter((x) => x.form === "vendored")) {
-    if (existsSync(r.source!)) await cp(r.source!, path.join(lean, r.path!), { recursive: true, dereference: true, filter: (s) => ![".lake", ".git"].includes(path.basename(s)) });
+    if (existsSync(r.source!)) await cp(r.source!, path.join(lean, r.path!), { recursive: true, dereference: true, filter: bundled(r.source!) });
     else todo.push({ group: "lean-contained", file: null, line: null, text: `${r.name} has no public source in the catalogue and its directory was not found to copy into \`lean/${r.path}\`` });
   }
   await writeFile(path.join(lean, "lakefile.toml"), renderLakefile({ name: a.slug.replace(/[^A-Za-z0-9]+/gu, "-"), libs, requires, toolkitLakefile: lakefileToml }), "utf8");

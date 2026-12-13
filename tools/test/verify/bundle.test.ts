@@ -242,6 +242,17 @@ describe("the corrected-paper bundle (V6)", () => {
     expect(await readFile(path.join(bundle, "corrected_paper", "_tikz", `${name}.pdf`), "utf8")).toBe("%PDF-1.4 the pictures\n");
   }, 60_000);
 
+  it("a source that is a git checkout: its .git/ and other dotfiles stay out of corrected_paper/, which the seal names whole", async () => {
+    const run = await seedRun();
+    await mkdir(path.join(run.runDir, "source", ".git", "refs"), { recursive: true });
+    await writeFile(path.join(run.runDir, "source", ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(path.join(run.runDir, "source", ".gitignore"), "*.aux\n", "utf8");
+    await writeFile(path.join(run.runDir, "source", "sec", ".DS_Store"), "x", "utf8");
+    await writeFile(path.join(run.runDir, "state.json"), JSON.stringify(run.state), "utf8");
+    await runV6(run);
+    expect(await files(path.join(run.runDir, "bundle", "corrected_paper"))).toEqual(["TODO.md", "main.tex", "sec/results.tex"]);
+  });
+
   it.skipIf(!FILE_SYMLINKS)("a linked source file is copied as the file itself, so the seal can name it", async () => {
     const run = await seedRun();
     const outside = await mkdtemp(path.join(os.tmpdir(), "verify-bundle-link-"));
@@ -652,6 +663,8 @@ describe("lean/ and MATCH.md", () => {
     await w("Papers/Demo/Basic.lean", "module\npublic import Mathlib.Data.Real.Basic\npublic import Toolkit.A\n\n-- @node: thm:rate\ntheorem rate : True := trivial\n");
     await w("Papers/Demo/tmp/Scratch.lean", "import Toolkit.Unused\n");
     await w("Papers/Demo/notes.md", "x");
+    // macOS's companion of a file copied to another disk: a dotfile, no module
+    await w("Papers/Demo/._Basic.lean", "\u0000\u0005\u0016\u0007");
     await w("Papers/Demo.lean", "module\npublic import Papers.Demo.Basic\n");
     await w("Toolkit.lean", "import Toolkit.A\n");
     await w("Toolkit/A.lean", "import Toolkit.B\nimport Mathlib.Order.Basic\n");
@@ -664,6 +677,10 @@ describe("lean/ and MATCH.md", () => {
     const runDir = path.join(root, "runs", "demo");
     await mkdir(path.join(runDir, "source"), { recursive: true });
     await writeFile(path.join(runDir, "source", "main.tex"), "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n", "utf8");
+    // a source that is a git checkout: the seal must not name what the registry refuses
+    await mkdir(path.join(runDir, "source", ".git"), { recursive: true });
+    await writeFile(path.join(runDir, "source", ".git", "HEAD"), "ref: refs/heads/main\n", "utf8");
+    await writeFile(path.join(runDir, "source", ".gitignore"), "*.aux\n", "utf8");
     const envs: EnvsJson = { main_file: "main.tex", files: ["main.tex"], newtheorem: {}, envs: [], bibliography: [] } as unknown as EnvsJson;
     const core = { qid: "demo", symbols: [], assumptions: [], definitions: [], statements: [] } as unknown as Core;
     await mkdir(path.join(runDir, "logs"), { recursive: true });
@@ -685,6 +702,7 @@ describe("lean/ and MATCH.md", () => {
     const named = [...(await files(path.join(runDir, "bundle", "lean"))).map((f) => `lean/${f}`), ...(await files(path.join(runDir, "bundle", "corrected_paper"))).map((f) => `corrected_paper/${f}`)].sort();
     named.push("page/page.json");
     expect(sealed.files.map((f) => f.path)).toEqual(named);
+    expect(named.filter((f) => f.split("/").some((part) => part.startsWith(".")))).toEqual([]);
     expect(await readFile(path.join(runDir, "bundle", "page", "page.json"), "utf8")).not.toContain(root);
     expect(named).toContain("lean/Papers/Demo/Basic.lean");
     const onDisk = new Map(await Promise.all(named.map(async (f) => [f, sha256(await readFile(path.join(runDir, "bundle", f)))] as const)));

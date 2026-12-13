@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -69,6 +69,8 @@ async function seed(paper = "module\npublic import Mathlib.Data.Real.Basic\npubl
   await w("repo/third_party/StatLean/lakefile.toml", 'name = "StatLean"\n[[require]]\nname = "mathlib"\nscope = "leanprover-community"\n');
   await w("repo/third_party/StatLean/LICENSE", "Apache-2.0\n");
   await w("repo/third_party/StatLean/.lake/build/x.olean", "bin");
+  await w("repo/third_party/StatLean/.gitignore", "/.lake\n");
+  await w("repo/third_party/StatLean/.github/workflows/ci.yml", "on: push\n");
   await w("tk/runs/demo/source/main.tex", "\\documentclass{article}\n\\begin{document}\nHello.\n\\end{document}\n");
   const root = path.join(top, "tk");
   const core = { qid: "demo", symbols: [], assumptions: [], definitions: [], statements: [] } as unknown as Core;
@@ -151,6 +153,8 @@ describe("bundle/lean is a standalone Lake project", () => {
     expect(await read("vendor/StatLean/LICENSE")).toBe("Apache-2.0\n");
     expect(existsSync(path.join(lean, "vendor", "StatLean", "StatLean", "T.lean"))).toBe(true);
     expect(existsSync(path.join(lean, "vendor", "StatLean", ".lake"))).toBe(false);
+    // nor any other dotfile: the registry takes none
+    expect((await readdir(path.join(lean, "vendor", "StatLean"))).sort()).toEqual(["LICENSE", "StatLean", "lakefile.toml"]);
     expect(r.bundle.lean).toMatchObject({ manifest: false, check: "Check.lean", self_contained: { ok: true, problems: [] }, warnings: [] });
     // built against: the files of the local checkout the paper reaches (through the library it provides too), by content
     const b = r.bundle.lean!.base[0]!;
@@ -167,6 +171,16 @@ describe("bundle/lean is a standalone Lake project", () => {
     expect(readme).toContain("- `StatLean` (statistics): no public repository carries the adapted copy this was built with, so it is included in `vendor/StatLean/`");
     expect(readme).toContain("Note: built against a local copy of Causalean: 3 file(s) of it are reached");
     expect(readme).not.toContain(os.tmpdir());
+  });
+
+  it("a vendored library in a folder whose own name starts with a dot is copied whole, its dotfiles apart", async () => {
+    const { args, root } = await seed();
+    await rename(path.join(path.dirname(root), "repo", "third_party", "StatLean"), path.join(root, ".statlean"));
+    await writeFile(path.join(root, "lakefile.toml"), `${LAKEFILE}\n[[require]]\nname = "StatLean"\npath = ".statlean"\n`, "utf8");
+    const r = await writeBundle(args);
+    const vendored = path.join(args.runDir, "bundle", "lean", "vendor", "StatLean");
+    expect((await readdir(vendored)).sort()).toEqual(["LICENSE", "StatLean", "lakefile.toml"]);
+    expect(r.bundle.lean).toMatchObject({ self_contained: { ok: true, problems: [] } });
   });
 
   it("an import that resolves nowhere, a path out of the bundle and a machine path are blocking", async () => {

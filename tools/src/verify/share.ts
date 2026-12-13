@@ -227,8 +227,10 @@ export async function sharePlan(a: { toolkitRoot: string; slug: string; deps?: S
   const page = json<{ title?: string; authors?: string }>(PAGE_FILE);
   if (!page) throw new Error(`cannot share ${slug}: the bundle has no ${PAGE_FILE} (an older layout, or the page snapshot was not written) — ${again}`);
   if (![...contents.keys()].some((f) => f.startsWith(`${PAPER_DIR}/`))) throw new Error(`cannot share ${slug}: the bundle has no ${PAPER_DIR}/ (an older layout) — ${again}`);
+  // (a dotfile came with a source that is a git checkout, until the bundle left them out: written again, it holds none)
+  const dotted = problems.some((p) => p.endsWith(": a dotfile is not part of a bundle"));
   problems.push(...bundleProblems(slug, contents));
-  if (problems.length > 0) throw new Error(`cannot share ${slug}: ${problems.length === 1 ? problems[0]! : `the registry would refuse the bundle:${problems.map((p) => `\n  - ${p.replace(/\s+/gu, " ")}`).join("")}`}`);
+  if (problems.length > 0) throw new Error(`cannot share ${slug}: ${problems.length === 1 ? problems[0]! : `the registry would refuse the bundle:${problems.map((p) => `\n  - ${p.replace(/\s+/gu, " ")}`).join("")}`}${dotted ? `\nThe bundle was written by an earlier version, which copied the paper's dotfiles into it — ${again}` : ""}`);
   const blocking = (bundle.todo_items ?? []).filter(isBlockingTodo);
   if (blocking.length > 0) {
     const shown = blocking.slice(0, 5).map((i) => i.text.replace(/\s+/gu, " ").slice(0, 140)).join("; ");
