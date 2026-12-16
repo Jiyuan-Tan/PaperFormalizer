@@ -236,6 +236,19 @@ export const MACHINE_RULES =
   "Run `lake` commands directly: each queues for the toolkit's build lock by itself (through the pipeline's lake shim). Never take or wrap " +
   "the build lock yourself (never import the pipeline's lock code or touch its lock files): one hold around many builds stops every other paper.";
 
+/** Codex-only: appended after MACHINE_RULES to every `codex exec` prompt (not to Claude workers, whose tools differ).
+ *  2026-12-16: the model chose `yield_time_ms` 1000, ~46% of commands came back still running, and every poll turn
+ *  re-sent the whole conversation (~94K tokens): polling was ~1/3 of proof-filler input. Caps from codex 0.169's own
+ *  tool descriptions: `exec_command` yield 250–30000 ms; an empty `write_stdin` poll waits up to 300000 ms; an `exec`
+ *  cell yields after its pragma `yield_time_ms` (default 30000). */
+export const CODEX_WAIT_RULES =
+  "[Waiting rules] Every turn re-sends this whole conversation, so a command that comes back still running and is then polled costs a full turn per poll. " +
+  "Never poll with short waits or `sleep`. Run a command that may take longer than a few seconds (`lake build`, `lake env lean`, a search over `.lake`) " +
+  "to completion inside ONE code-mode cell: open the cell with `// @exec: {\"yield_time_ms\": 900000}`, start the command with `tools.exec_command` " +
+  "(its `yield_time_ms` is capped at 30000), then, in the same cell, while the result has a `session_id` and no `exit_code`, call " +
+  "`tools.write_stdin({session_id, chars: \"\", yield_time_ms: 300000})` (300000 is that call's cap); print only what you need from the end. " +
+  "If the cell itself still comes back running, `wait` on it with `yield_time_ms` 300000, and again if needed — a long build or a build-lock wait is not a hang.";
+
 function leanLspCodexFlags(input: CodexRunInput, callTag?: string): string[] {
   if (input.leanLsp === false) return [];
   const cfg = localConfig();
@@ -670,7 +683,7 @@ async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; std
   ].join(" ");
   const script = `${setup} && ${cmd}`;
 
-  const promptWithMarker = `${input.prompt}\n\n${MACHINE_RULES}\n\n[${marker}] — machine tag for run-liveness tracking; ignore.`;
+  const promptWithMarker = `${input.prompt}\n\n${MACHINE_RULES}\n\n${CODEX_WAIT_RULES}\n\n[${marker}] — machine tag for run-liveness tracking; ignore.`;
   return await spawnWithInactivityTimeout(bashBinary(), ["-lc", script], {
     cwd: input.cwd,
     // Carries OPENAI_API_KEY + the dedicated CODEX_HOME in api mode; identical

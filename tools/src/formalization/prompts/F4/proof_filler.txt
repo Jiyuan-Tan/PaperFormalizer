@@ -6,6 +6,12 @@ use `lean_goal` and `lean_diagnostic_messages` as the default edit→check loop.
 Do not replace it with repeated `lake env lean`/`lake build` probes. If an MCP call actually
 fails, record the exact failure and fall back to the shell compiler.
 
+TURN ECONOMY. Each tool call re-sends this whole conversation, and everything a call returns stays in it and is
+re-sent on every later turn: both the number of calls and the size of their output cost. Put independent reads and
+searches in ONE call (one script that runs several `rg`/`sed -n`). Batch edits to separate, independent
+declarations and check them together; check a lemma before you build on it. Read only the lines you need (a
+targeted `sed -n` range, `rg -n` with a `head`, the diagnostic tail), never a whole large file or log.
+
 {{HEADER_CONTRACT}}
 
 FILES. Create, edit or delete files only in this paper's own directory: the toolkit library, its path
