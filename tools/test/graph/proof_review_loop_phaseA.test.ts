@@ -1,3 +1,6 @@
+import { cp, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect } from "vitest";
 import { createEmptyGraph } from "../../src/graph/store.js";
 import { addAssumption, addEdge, addNode, setProof, setNodeReview } from "../../src/graph/mutate.js";
@@ -326,5 +329,73 @@ describe("proof-review loop — budgets, worker failures and the basis ledger", 
     expect(outcome).toMatchObject({ status: "escalate", route: "hint", phase: "2.5" });
     expect((outcome as { reason: string }).reason).toContain("[standing-drift]");
     expect((outcome as { reason: string }).reason).toContain("H7 missing");
+  });
+});
+
+describe("proof-review loop — several escalations in one pass", () => {
+  it.each([
+    { label: "an explicit unadjudicable", other: "unadjudicable", route: "unclear" },
+    { label: "missing substrate", other: "needs-substrate", route: "build-substrate" },
+  ])("$label behind a scaffold-mismatch halts: F2 is never handed a target it may not settle", async ({ other, route }) => {
+    const scaffolded: string[][] = [];
+    const lean = { kind: "scaffold-mismatch", obj_id: "t2", reason: "retype the field" };
+    const outcome = await runProofReviewLoop({
+      ctx: { repoRoot: "/tmp", qid: "q" },
+      deps: throwingDeps,
+      buildCheck: async () => ({ ok: true, errors: "" }),
+      refresh: async () => rs(),
+      scaffold: async (a) => { scaffolded.push(a.targets); },
+      fill: async (g): Promise<FillerResult> => ({ graph: g, escalate: null, summary: "" }),
+      review: async (s): Promise<ReviewerResult> => scaffolded.length
+        ? okReview(s.graph)
+        : { graph: s.graph, ok: false, escalate: lean, escalations: [lean, { kind: other, obj_id: "t1", reason: "a side is missing" }], blocking: ["t1", "t2"], substrateGates: [] },
+    });
+    expect(scaffolded).toEqual([]);
+    expect(outcome).toMatchObject({ status: "escalate", route, kind: other, obj_id: "t1" });
+  });
+});
+
+describe("proof-review loop — the filler's conversation", () => {
+  /** The loop over the real filler, its worker stubbed: the session each fill continued, in order.
+   *  `t1` is open until `fills` fills ran; the first `scaffolds` reviews send it to an F2 that leaves the tree red. */
+  async function sessions(fills: number, scaffolds = 0) {
+    const root = await mkdtemp(join(tmpdir(), "filler-session-"));
+    try {
+      const file = join(root, "rollout.jsonl");
+      await writeFile(file, "");
+      const prompts = "src/formalization/prompts/F4";
+      await cp(join(process.cwd(), prompts), join(root, "tools", prompts), { recursive: true });
+      const resumed: (string | undefined)[] = [];
+      let reviews = 0;
+      const outcome = await runProofReviewLoop({
+        ctx: { repoRoot: root, qid: "q" },
+        leanDir: root,
+        deps: {
+          runCodex: async (i) => {
+            resumed.push(i.resume?.id);
+            return { stdout: JSON.stringify({ added_assumptions: [], escalate: null, printed_step_fixes: [], summary: "s" }), stderr: "", session: { id: `s${resumed.length}`, file, contextTokens: 1000 } };
+          },
+        },
+        buildCheck: async () => ({ ok: true, errors: "" }),
+        refresh: async () => ({ ...rs(), graph: resumed.length < fills ? setProof(settledGraph(), "t1", "sorry", 1) : settledGraph() }),
+        scaffold: async () => { throw new Error("F2 compile gate failed:\nA.lean:1:1: error: unknown identifier"); },
+        review: async (s) => ++reviews > scaffolds
+          ? okReview(s.graph)
+          : { graph: s.graph, ok: false, escalate: { kind: "scaffold-mismatch", obj_id: "t1", reason: `gap ${reviews}` }, blocking: ["t1"], substrateGates: [] },
+      });
+      expect(outcome.status).toBe("completed");
+      return resumed;
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  it("goes from one fill to the next, up to three", async () => {
+    expect(await sessions(4)).toEqual([undefined, "s1", "s2", undefined]);
+  });
+
+  it("ends when the Lean is edited elsewhere: at every re-scaffold, and at the end of Phase A", async () => {
+    // two repairs of a red re-scaffold, then the proof fill
+    expect(await sessions(4, 2)).toEqual([undefined, undefined, undefined, "s3"]);
   });
 });

@@ -962,6 +962,8 @@ describe("run status: who a halt waits on", () => {
   it("says what a live run is doing without prompt sizes or paths", () => {
     const ev = (message: string) => ({ at: "", stage: "3.5", status: "dispatch", message });
     expect(liveHeadline(ev("F3.5 delta reviewer :: batch[ass:pin-1,ass:pin-2,ass:pin-3]: prompt 39767 bytes from [/a/b/c/stage3_5.txt, /x/y/z/brief.md]"))).toBe("F3.5 delta reviewer :: 3 results — working");
+    const ids = Array.from({ length: 12 }, (_, i) => `ass:a-long-assumption-name-${i}`).join(",");
+    expect(liveHeadline(ev(`F2.5 delta reviewer :: batch[${ids}]: prompt 39767 bytes from [/a/b/c/stage3_5.txt, /x/y/z/brief.md]`))).toBe("F2.5 delta reviewer :: 12 results — working");
     expect(liveHeadline(ev("F3 proof filler: stdout 850 bytes"))).toBe("F3 proof filler — done");
     expect(liveHeadline({ ...ev("statement review completed"), stage: "V1.5" })).toBe("V1.5 · statement review completed");
   });

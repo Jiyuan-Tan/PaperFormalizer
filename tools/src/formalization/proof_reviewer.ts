@@ -70,6 +70,7 @@ import {
   normalizeReviewerObjId,
   parseReviewerReply,
   resolveVerdictIds,
+  MISSING_VERDICT,
   REVIEWER_OUTPUT_SCHEMA,
   toVerdictArray,
   type ReviewerEscalation,
@@ -83,10 +84,15 @@ import type { RejectedRewind } from "../verify/types.js";
 import { librarySourceRootsLine } from "../toolkit/search.js";
 
 /** Max concurrent reviewer agents (one codex — or codex+claude in convergence — per target).
- *  One FOCUSED agent per object beats handing a single agent the
- *  whole batch and trusting its internal attention split (which satisfices and skims). 6 keeps the
+ *  A focused group per agent (`REVIEW_GROUP`) beats handing a single agent the
+ *  whole frontier and trusting its internal attention split (which satisfices and skims). 6 keeps the
  *  process/file-handle count well under the cluster caps even when convergence doubles the per-unit calls. */
 const REVIEW_CONCURRENCY = 6;
+
+/** Targets per review call, by stakes. A call's cost is nearly flat in its targets (2026-12-17, 170
+ *  runs: one target $0.127, five definitions $0.118, three lemmas $0.211), so a small group pays the
+ *  rubric and the Lean look-ups again for little. */
+export const REVIEW_GROUP = { theorem: 3, lemma: 6, shallow: 12 } as const;
 
 
 /** Fence a fetched-TeX excerpt for a prompt. `~~~~~` fences instead of triple
@@ -654,7 +660,7 @@ export async function runReviewer(args: {
           coreContributionContext,
           "DELIVERED REVERSE USES-CLOSURE (all delivered statement/proof consumers, direct or transitive):",
           consumers.length ? consumers.map((x) => `  - ${x}`).join("\n") : "  (none)",
-          "AUDIT RULE: emit one statement_verdicts entry for this obj_id. `matched` ONLY if you independently conclude all three: (1) it is a genuinely secondary theorem OR a cited node; (2) it is neither a headline nor headline-support; and (3) no delivered result consumes it directly or transitively. The node's proved status, mathematical size, or plan `crux` flag alone does not make it a headline; judge its role in the core's advertised contribution. Emit `drift` if any condition fails or the evidence is ambiguous. On drift set escalate.kind=`delivery-role-conflict` and explain which advertised contribution or delivered consumer makes omission illegal. Never request a Lean declaration merely because this audit target has no Lean anchor.",
+          "AUDIT RULE: emit one statement_verdicts entry for this obj_id. `matched` ONLY if you independently conclude all three: (1) it is a genuinely secondary theorem OR a cited node; (2) it is neither a headline nor headline-support; and (3) no delivered result consumes it directly or transitively. The node's proved status, mathematical size, or plan `crux` flag alone does not make it a headline; judge its role in the core's advertised contribution. Emit `drift` if any condition fails or the evidence is ambiguous. On drift add an `escalate` entry of kind `delivery-role-conflict` and explain which advertised contribution or delivered consumer makes omission illegal. Never request a Lean declaration merely because this audit target has no Lean anchor.",
         ].join("\n");
         return { block, pinned: "", referenced: [], results: [], basis: reviewBasisHash([block]) };
       }
@@ -995,10 +1001,11 @@ export async function runReviewer(args: {
   // The reviewer used to hand ALL targets to one codex and trust it to split attention — the
   // satisficing skim that passes a weaker-than-claimed statement. Instead fan out by object, with
   // the attention budget tiered by stakes:
-  //   • THEOREM (the headline claim)     → its OWN high-effort call; never batched.
-  //   • LEMMA                            → high-effort, batched in small groups of ≤3 (load-bearing).
-  //   • DEFINITION / ASSUMPTION          → medium-effort, batched ≤5 (cheap structural checks).
-  //   • SYMBOL CLUSTER (setup/env)       → medium-effort, batched ≤5.
+  //   • THEOREM (the headline claim)     → high-effort, the smallest groups (`REVIEW_GROUP.theorem`).
+  //   • LEMMA                            → high-effort, `REVIEW_GROUP.lemma` (load-bearing).
+  //   • DEFINITION / ASSUMPTION          → medium-effort, `REVIEW_GROUP.shallow` (cheap structural checks).
+  //   • SYMBOL CLUSTER (setup/env)       → medium-effort, `REVIEW_GROUP.shallow`.
+  //   • DELIVERY target                  → its own high-effort call.
   // A batch verdict PRE-EMPTS the individual call; anything a batch drops/omits (or any singleton)
   // falls through to its own HIGH-effort individual call — the faithfulness floor (never silent-pass).
   const EMPTY: ReviewerOutput = { status: "ok", statement_verdicts: [], assumption_verdicts: [], substrate_gates: [], escalate: null };
@@ -1160,6 +1167,8 @@ export async function runReviewer(args: {
   // A reviewer's account ran out: no later unit of the pass can be dual-reviewed, so none is
   // dispatched — the other reviewer's half would be paid for and then thrown away.
   let spentAccount: string | null = null;
+  // Targets a group's reply gave no verdict on: their own call in wave 2 does, not a made-up drift.
+  const omitted = new Set<string>();
   // Run one tier unit. F2.5 is always Codex-only. F4 (convergence) dual-reviews EVERY unit with
   // the Claude peer. A parse failure surfaces a gate-level escalate (no obj_id → routes to the
   // orchestrator, not an F2 re-scaffold of one object); the other units' verdicts still apply.
@@ -1169,8 +1178,10 @@ export async function runReviewer(args: {
     effort: "high" | "medium",
     expectedIds: string[],
   ): Promise<ReviewerOutput> => {
+    // Only a target's own call reports it failed: what a group leaves open goes alone in wave 2.
+    const alone = expectedIds.length === 1;
     if (spentAccount !== null) {
-      failedUnits.push({ label, targets: expectedIds, error: spentAccount });
+      if (alone) failedUnits.push({ label, targets: expectedIds, error: spentAccount });
       return EMPTY;
     }
     try {
@@ -1179,8 +1190,8 @@ export async function runReviewer(args: {
       if (err instanceof CodexAuthError) throw err;
       const error = err instanceof Error ? err.message : String(err);
       if (isSpentAccountFailure(error)) spentAccount ??= error;
-      console.warn(`[f${args.mode === "convergence" ? "4" : "2.5"}] review unit ${label} failed (its targets stay unreviewed this pass): ${error.slice(0, 300)}`);
-      failedUnits.push({ label, targets: expectedIds, error });
+      console.warn(`[f${args.mode === "convergence" ? "4" : "2.5"}] review unit ${label} failed (${alone ? "its target stays unreviewed this pass" : "its targets go one by one"}): ${error.slice(0, 300)}`);
+      if (alone) failedUnits.push({ label, targets: expectedIds, error });
       return EMPTY;
     }
   };
@@ -1259,11 +1270,13 @@ export async function runReviewer(args: {
     try {
       const enforceExpected = (peer: ReviewerOutput, reviewer: "codex" | "claude"): ReviewerOutput => {
         const graded = gradeReviewerOutput(peer, expectedIds, idAliases);
+        const skipped = new Set(expectedIds.length > 1 ? graded.rows.filter((row) => row.note === MISSING_VERDICT).map((row) => row.obj_id) : []);
+        for (const id of skipped) omitted.add(id);
         const forced = graded.rows
-          .filter((row) => row.verdict === "drift")
+          .filter((row) => row.verdict === "drift" && !skipped.has(row.obj_id))
           .map((row) => ({ obj_id: row.obj_id, verdict: "drift" as const, note: row.note }));
         if (args.mode === "convergence") {
-          for (const objId of expectedIds) {
+          for (const objId of expectedIds.filter((id) => !skipped.has(id))) {
             const key = ledgerKeyByObjId.get(objId);
             const evidence = key ? evidenceByKey.get(key) : undefined;
             if (!key || !evidence) continue;
@@ -1290,7 +1303,7 @@ export async function runReviewer(args: {
             });
           }
         }
-        for (const objId of expectedIds.filter((id) => citedObjIds.has(id))) {
+        for (const objId of expectedIds.filter((id) => citedObjIds.has(id) && !skipped.has(id))) {
           const cited = citedByObjId.get(objId);
           const sourceRows = (peer.substrate_gates ?? []).filter((gate) => {
             if (gate.gate_class !== "cited") return false;
@@ -1374,6 +1387,10 @@ export async function runReviewer(args: {
       }
       return o;
     } catch (err) {
+      if (expectedIds.length > 1) {
+        console.warn(`[f${args.mode === "convergence" ? "4" : "2.5"}] reply for ${label} did not parse: its targets go one by one`);
+        return EMPTY;
+      }
       return {
         escalate: {
           kind: "unparsable-output",
@@ -1400,18 +1417,19 @@ export async function runReviewer(args: {
     }
     return out;
   };
-  const LEMMA_BATCH = 3;
-  const SHALLOW_BATCH = 5;
 
-  // ── WAVE 1 — batch pre-audit (lemmas high@≤3; defs/assumptions + symbols medium@≤5) ──
+  // ── WAVE 1 — batch pre-audit (theorems + lemmas high; defs/assumptions + symbols medium) ──
   const batchUnits: { label: string; prompt: string; effort: "high" | "medium"; expectedIds: string[] }[] = [
-    ...groupsOf(lemmaItems, LEMMA_BATCH).map((g) => ({
+    ...groupsOf(theoremItems, REVIEW_GROUP.theorem).map((g) => ({
+      label: `theorem-batch[${g.map((x) => x.row.obj_id).join(",")}]`, prompt: targetPrompt(g), effort: "high" as const, expectedIds: g.map((x) => x.row.obj_id),
+    })),
+    ...groupsOf(lemmaItems, REVIEW_GROUP.lemma).map((g) => ({
       label: `lemma-batch[${g.map((x) => x.row.obj_id).join(",")}]`, prompt: targetPrompt(g), effort: "high" as const, expectedIds: g.map((x) => x.row.obj_id),
     })),
-    ...groupsOf(shallowItems, SHALLOW_BATCH).map((g) => ({
+    ...groupsOf(shallowItems, REVIEW_GROUP.shallow).map((g) => ({
       label: `batch[${g.map((x) => x.row.obj_id).join(",")}]`, prompt: targetPrompt(g), effort: "medium" as const, expectedIds: g.map((x) => x.row.obj_id),
     })),
-    ...groupsOf(symbolRows, SHALLOW_BATCH).map((g) => ({
+    ...groupsOf(symbolRows, REVIEW_GROUP.shallow).map((g) => ({
       label: `sym-batch[${g.map((x) => x.id).join(",")}]`, prompt: symbolPrompt(g), effort: "medium" as const, expectedIds: g.map((x) => x.id),
     })),
   ];
@@ -1427,12 +1445,13 @@ export async function runReviewer(args: {
       .map((v) => normId(v.obj_id ?? v.id ?? v.object ?? v.target))
       .filter((x) => x.length > 0),
   );
+  for (const id of omitted) covered.delete(id);
 
-  // ── WAVE 2 — individual HIGH-effort audits: every theorem, plus any lemma / def / assumption /
-  // symbol the batch did not cover (singletons, drops, parse failures). The faithfulness floor. ──
+  // ── WAVE 2 — individual HIGH-effort audits: every delivery target, plus any theorem / lemma / def /
+  // assumption / symbol the batch did not cover (singletons, drops, parse failures). The faithfulness floor. ──
   const indivUnits: { label: string; prompt: string; expectedIds: string[] }[] = [
     ...deliveryItems.map((t) => ({ label: t.row.obj_id, prompt: targetPrompt([t]), expectedIds: [t.row.obj_id] })),
-    ...theoremItems.map((t) => ({ label: t.row.obj_id, prompt: targetPrompt([t]), expectedIds: [t.row.obj_id] })),
+    ...theoremItems.filter((t) => !covered.has(t.row.obj_id)).map((t) => ({ label: t.row.obj_id, prompt: targetPrompt([t]), expectedIds: [t.row.obj_id] })),
     ...lemmaItems.filter((t) => !covered.has(t.row.obj_id)).map((t) => ({ label: t.row.obj_id, prompt: targetPrompt([t]), expectedIds: [t.row.obj_id] })),
     ...shallowItems.filter((t) => !covered.has(t.row.obj_id)).map((t) => ({ label: t.row.obj_id, prompt: targetPrompt([t]), expectedIds: [t.row.obj_id] })),
     ...symbolRows.filter((s) => !covered.has(s.id)).map((s) => ({ label: s.id, prompt: symbolPrompt([s]), expectedIds: [s.id] })),

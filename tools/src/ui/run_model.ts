@@ -503,6 +503,7 @@ function headlineOf(ev: RunEvent | null): string {
   if (!ev) return "";
   return ev.message.split("\n")[0]!.replace(/\s+/g, " ")
     .replace(/(?:\/[^\s/\],]+){2,}\/([^\s/\],]+)/g, "$1") // a path: its file name
+    .replace(/batch\[([^\]]*)\]/, (_, l: string) => `${l.split(",").length} results`) // before the cut: a group's ids alone can fill it
     .slice(0, 200);
 }
 
@@ -512,8 +513,7 @@ export function liveHeadline(ev: RunEvent | null): string {
   const name = stageName(ev.stage);
   const m = headlineOf(ev)
     .replace(/:\s*prompt \d+ bytes from \[.*$/, " — working")
-    .replace(/:\s*stdout \d+ bytes\s*$/, " — done")
-    .replace(/batch\[([^\]]*)\]/, (_, l: string) => `${l.split(",").length} results`);
+    .replace(/:\s*stdout \d+ bytes\s*$/, " — done");
   return /^[FV]\d/.test(m) ? m : `${name} · ${m}`; // a message that names its stage keeps it alone
 }
 

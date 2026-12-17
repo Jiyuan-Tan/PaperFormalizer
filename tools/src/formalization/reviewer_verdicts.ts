@@ -56,13 +56,16 @@ interface AssumptionVerdict {
   verdict: "faithful-refinement" | "regularity-bookkeeping" | "substrate-gate" | "content-gate";
   note?: string;
 }
+interface ReplyEscalate { kind: string; obj_id?: string; reason: string; witness?: unknown }
+
 export interface ReviewerOutput {
   /** Not asked of the reviewer and never read: tolerated in a reply (`hasReviewerShape`), not kept. */
   status?: "ok" | "flagged";
   statement_verdicts?: StatementVerdict[];
   assumption_verdicts?: AssumptionVerdict[];
   substrate_gates?: SubstrateGate[];
-  escalate?: { kind: string; obj_id?: string; reason: string; witness?: unknown } | null;
+  /** One entry per flagged target; a single object is an older or a claude reply's form. */
+  escalate?: ReplyEscalate | ReplyEscalate[] | null;
   /** Runner-side (never in the model's reply): every `escalate` the review units of one pass
    *  emitted, accumulated by `mergeOutputs`. `escalate` keeps the first one. */
   escalations?: unknown[];
@@ -139,11 +142,8 @@ function normalizeEscalate(raw: unknown): ReviewerEscalation | null {
   // return null and let the loop route those to F2 revise — instead of HALTING on a manufactured
   // `unadjudicable` (proof_review_loop routes a non-scaffold-mismatch escalate to the orchestrator).
   if (Array.isArray(raw)) {
-    for (const item of raw) {
-      const norm = normalizeEscalate(item);
-      if (norm && norm.kind && norm.kind !== "unadjudicable") return norm;
-    }
-    return null;
+    const named = raw.map(normalizeEscalate).filter((e): e is ReviewerEscalation => !!e && !e.kind_synthesized);
+    return named.find((e) => e.kind !== "unadjudicable") ?? named[0] ?? null;
   }
   if (!raw || typeof raw !== "object") return null;
   const e = raw as Record<string, unknown>;
@@ -250,7 +250,7 @@ export const REVIEWER_OUTPUT_SCHEMA: Record<string, unknown> = {
         },
       },
     },
-    escalate: nullable({
+    escalate: nullable({ type: "array", items: {
       type: "object", additionalProperties: false, required: ["kind", "obj_id", "reason", "unpinned", "witness"],
       properties: {
         kind: str, obj_id: nullable(str), reason: str, unpinned: nullable(str),
@@ -259,7 +259,7 @@ export const REVIEWER_OUTPUT_SCHEMA: Record<string, unknown> = {
           properties: { type: { enum: ["counterexample", "hyps-insufficient", "hyps-contradictory"] }, detail: str },
         }),
       },
-    }),
+    } }),
   },
 };
 
@@ -553,13 +553,22 @@ export function mergeOutputs(a: ReviewerOutput, b: ReviewerOutput): ReviewerOutp
     statement_verdicts: [...byId.values()],
     assumption_verdicts: [...aById.values()],
     substrate_gates: [...(a.substrate_gates ?? []), ...(b.substrate_gates ?? [])],
-    escalate: a.escalate ?? b.escalate ?? null,
+    escalate: raisedEscalate(a) ?? raisedEscalate(b),
     escalations: [...escalationList(a), ...escalationList(b)],
   };
 }
 
+/** The note of the drift that stands for a target the reply gave no verdict on. */
+export const MISSING_VERDICT = "missing reviewer verdict";
+
+/** A reply's `escalate`; an empty list is none. */
+function raisedEscalate(o: ReviewerOutput): ReviewerOutput["escalate"] & {} | null {
+  return o.escalate == null || (Array.isArray(o.escalate) && o.escalate.length === 0) ? null : o.escalate;
+}
+
 function escalationList(o: ReviewerOutput): unknown[] {
-  return o.escalations ?? (o.escalate != null ? [o.escalate] : []);
+  const own = raisedEscalate(o);
+  return o.escalations ?? (own ? [own] : []);
 }
 
 /** Every escalation of a review pass: `escalations`, else the one `escalate`. */
@@ -661,7 +670,7 @@ export function gradeReviewerOutput(
   for (const id of expected) {
     if (!seen.has(id)) {
       // why: missing target verdicts are reviewer dropouts, not passes.
-      canonicalRows.push(minimalRow(id, "drift", "missing reviewer verdict"));
+      canonicalRows.push(minimalRow(id, "drift", MISSING_VERDICT));
     }
   }
   const blocking = canonicalRows.filter((r) => r.verdict === "drift").map((r) => r.obj_id);

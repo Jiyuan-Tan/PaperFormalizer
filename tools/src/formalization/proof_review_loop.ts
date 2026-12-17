@@ -4,7 +4,7 @@ import path from "node:path";
 import { appendRunGates } from "./run_gates.js";
 import { frozenClosuresComplete, frozenTheoremsProven, progressed } from "../graph/progress.js";
 import { hasRealSorry, proofTreeMeasure, stripLeanComments } from "../graph/extractor.js";
-import { runFiller, type FillerEscalation, type FillerResult } from "./proof_filler.js";
+import { runFiller, type FillerEscalation, type FillerResult, type FillerSession } from "./proof_filler.js";
 import { reviewerEscalations, runReviewer, type ReviewerResult, type ReviewerEscalation, type StatementWitness } from "./proof_reviewer.js";
 import { proofReviewRewindAxis } from "../verify/cross_stage_rewind.js";
 import { lintUnusedHypotheses } from "./unused_hypothesis_lint.js";
@@ -16,7 +16,7 @@ import type { ReviewBasisLedger } from "../graph/review_scope.js";
 import type { GraphSkeletonRow } from "../graph/skeleton.js";
 import type { FormalizationGraph } from "../graph/types.js";
 import { writeJsonAtomic } from "../shared/json_atomic.js";
-import { isSpentAccountFailure, type CodexRunInput } from "../shared/codex.js";
+import { isSpentAccountFailure, type CodexRunInput, type CodexRunResult } from "../shared/codex.js";
 import type { ClaudeRunInput } from "../workers/claude.js";
 import { appendPipelineLog } from "../log.js";
 import { loadState, saveState } from "../state.js";
@@ -176,6 +176,17 @@ export function governByPinnedReadings(r: ReviewerResult): ReviewerResult {
   }
   const escalations = all.map(lean);
   return { ...r, escalate: r.escalate ? escalations[all.indexOf(r.escalate)] ?? lean(r.escalate) : null, escalations };
+}
+
+/**
+ * The escalation that decides where a pass goes: the first that F2 may not settle (`scaffoldFixable`),
+ * wherever in a unit's list or in the pass it stands. The targets of a re-scaffold are ALL the pass
+ * flagged, so a Lean-side finding in the lead would hand F2 a target the reviewer could not judge.
+ * (An unparsable reply is no judgment: it leads only when nothing else was raised.)
+ */
+function leadEscalation(r: ReviewerResult): ReviewerResult {
+  const lead = reviewerEscalations(r).find((e) => !scaffoldFixable(e.kind, e.kind_synthesized) && e.kind !== "unparsable-output");
+  return lead && lead !== r.escalate ? { ...r, escalate: lead } : r;
 }
 
 /**
@@ -556,7 +567,7 @@ export function discardReroutedAgentAssumptions(
 export async function runProofReviewLoop(args: {
   ctx: { repoRoot: string; qid: string; toolkit?: ToolkitConfig };
   deps: {
-    runCodex: (o: CodexRunInput) => Promise<{ stdout: string; stderr: string }>;
+    runCodex: (o: CodexRunInput) => Promise<CodexRunResult>;
     runClaude?: (o: ClaudeRunInput) => Promise<string>;
   };
   formalizationDir?: string;
@@ -702,6 +713,10 @@ export async function runProofReviewLoop(args: {
       if (!r.graph) throw new Error(r.error ? `proof-review loop: graph refresh failed — ${r.error}` : "proof-review loop: no graph to refresh");
       return { graph: r.graph, skeleton: r.skeleton, dirty: r.dirty, hashes: r.hashes };
     });
+  // The filler's conversation, continued from one fill to the next while it fits; dropped when anyone
+  // else edits the Lean it has read: a re-scaffold, and the end of Phase A (carried-over proofs put
+  // back, premises retired). In memory only: a resume starts anew.
+  let fillerSession: FillerSession | null = null;
   const fill: (g: FormalizationGraph, directive?: string, priorSessions?: string) => Promise<FillerResult> =
     args.fill ?? (async (graph, directive, priorSessions) => {
       const liveDirective = await resolveLiveFillerDirective(
@@ -709,7 +724,7 @@ export async function runProofReviewLoop(args: {
         args.state,
         args.fillerDirective ?? null,
       );
-      return runFiller({
+      const r = await runFiller({
         ctx: args.ctx,
         deps: args.deps,
         graph,
@@ -717,7 +732,10 @@ export async function runProofReviewLoop(args: {
         corePath: args.corePath,
         directive: [liveDirective, directive].filter((x): x is string => !!x?.trim()).join("\n\n") || null,
         priorSessions: priorSessions ?? null,
+        session: fillerSession,
       });
+      fillerSession = r.session ?? null;
+      return r;
     });
   // ── REVIEW BASIS LEDGER ── what each node was last reviewed on and how often (see
   // `graph/review_scope.ts`), kept beside the graph like the F4 partial receipts. A `drift` node
@@ -740,7 +758,7 @@ export async function runProofReviewLoop(args: {
     ((s, mode, opts) => runReviewer({ ctx: args.ctx, deps: args.deps, graph: s.graph, skeleton: s.skeleton, dirty: s.dirty, hashes: s.hashes, mode, leanDir, corePath: args.corePath, debugLogDir: logDir || undefined, reviewBasis: basisLedger, rereviewUnchanged: opts?.rereviewUnchanged }));
   // A pinned reading binds: an ambiguity it settles is a Lean-side fix in every phase.
   const review = async (s: RefreshState, mode: "delta" | "convergence"): Promise<ReviewerResult> => {
-    const r = governByPinnedReadings(await rawReview(s, mode, { rereviewUnchanged }));
+    const r = leadEscalation(governByPinnedReadings(await rawReview(s, mode, { rereviewUnchanged })));
     rereviewUnchanged = false;
     if (r.reviewBasis) {
       // The reroute mark is the loop's: keep it on an entry whose basis the reviewer left unchanged.
@@ -907,6 +925,7 @@ export async function runProofReviewLoop(args: {
       await saveCounters();
       await markRerouted(targets);
       try {
+        fillerSession = null;
         await args.scaffold({ redirect, targets });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1108,6 +1127,7 @@ export async function runProofReviewLoop(args: {
   // the statement-only F2.5 contract. Once Phase A accepts those statements,
   // reactivate the proofs mechanically before F3: re-proving unchanged work is
   // both expensive and an avoidable source of drift.
+  fillerSession = null;
   const restored = await restoreCarryoverProofs(leanDir);
   if (restored.count > 0) {
     console.warn(

@@ -7,7 +7,8 @@ import { nodeIdToObjId, objIdToNodeId } from "../graph/from_note.js";
 import { reviewerObjId } from "../graph/skeleton.js";
 import { untaggedSorryDecls } from "../graph/extractor.js";
 import { isUndeliveredNode, type AssumptionClass, type FormalizationGraph } from "../graph/types.js";
-import type { CodexRunInput } from "../shared/codex.js";
+import { isSpentAccountFailure, type CodexRunInput, type CodexRunResult, type CodexSession } from "../shared/codex.js";
+import { CodexAuthError } from "../shared/codex_auth.js";
 import type { ToolkitConfig } from "../toolkit/config.js";
 import { parseJsonWithEscapeRepair } from "../shared/codex_json.js";
 import { promptPath, verifyRunDir } from "../paths.js";
@@ -51,6 +52,43 @@ export interface FillerResult {
   graph: FormalizationGraph;
   escalate: FillerEscalation | null;
   summary: string;
+  /** The conversation this call was made in, for the next call to continue (`fillerSessionContinues`). */
+  session?: FillerSession;
+}
+
+/**
+ * A filler conversation kept across calls. A new session spends about half its cost on the fixed
+ * prompt and on reading back the files the session before it had open (4,078 calls, 2026-12-17),
+ * and it nearly always has the same focus. Bounded, because every turn re-sends the conversation.
+ */
+export interface FillerSession {
+  codex: CodexSession;
+  /** Calls made in it so far. */
+  calls: number;
+  /** The focus nodes its prompt carries in full (`focusKey`). */
+  focus: string;
+}
+
+/** Calls one filler conversation serves; `PAPERFORMALIZER_FILLER_SESSION_CALLS` overrides (1 = a new
+ *  session every call). */
+const FILLER_SESSION_CALLS = 3;
+/** No further call is put on a conversation that already holds this many tokens. */
+export const FILLER_SESSION_CONTEXT_MAX = 160_000;
+
+function fillerSessionCalls(): number {
+  const raw = process.env.PAPERFORMALIZER_FILLER_SESSION_CALLS?.trim();
+  if (!raw) return FILLER_SESSION_CALLS;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new Error(`invalid PAPERFORMALIZER_FILLER_SESSION_CALLS=${JSON.stringify(raw)}; expected a whole number, 1 or more`);
+  return n;
+}
+
+/** Whether the next call goes on in `session`: the same focus (its statements and roadmaps are on the
+ *  session's first page), or none left (a build repair of what it wrote), and room for another call. */
+export function fillerSessionContinues(session: FillerSession | null | undefined, focus: string): session is FillerSession {
+  const calls = fillerSessionCalls(); // read on every call: a bad override stops the first one
+  return !!session && session.calls < calls && session.codex.contextTokens < FILLER_SESSION_CONTEXT_MAX &&
+    (focus === session.focus || focus === "") && existsSync(session.codex.file);
 }
 
 /**
@@ -184,6 +222,33 @@ const oneLine = (s: string): string => {
   return t.length > ONE_LINE ? t.slice(0, ONE_LINE) + "…" : t;
 };
 
+const usesOf = (graph: FormalizationGraph, id: string): string[] => [...new Set(graph.edges
+  .filter((e) => (e.kind === "statement-uses" || e.kind === "proof-uses") && e.from === id)
+  .map((e) => e.to))];
+
+/** The open nodes, this round's focus first (see `FOCUS_PER_ROUND`). */
+function openWork(graph: FormalizationGraph): { focus: FormalizationGraph["nodes"]; rest: FormalizationGraph["nodes"] } {
+  const open = graph.nodes.filter(
+    (n) => (n.kind === "theorem" || n.kind === "lemma") && !isUndeliveredNode(n) && n.proof.state !== "complete",
+  );
+  const openIds = new Set(open.map((n) => n.id));
+  const openDeps = (id: string) => usesOf(graph, id).filter((d) => openIds.has(d)).length;
+  const ranked = open.map((n, i) => ({ n, i, deps: openDeps(n.id) })).sort((a, b) => a.deps - b.deps || a.i - b.i).map((x) => x.n);
+  return { focus: ranked.slice(0, FOCUS_PER_ROUND), rest: ranked.slice(FOCUS_PER_ROUND) };
+}
+
+/** The focus nodes as a filler session is bound to them: their ids and statements. */
+const focusKey = (graph: FormalizationGraph): string =>
+  openWork(graph).focus.map((n) => `${n.id}: ${n.nl.statement}`).sort().join("\n");
+
+const nodeHead = (n: FormalizationGraph["nodes"][number]): string =>
+  `- ${n.id} (${n.kind}, ${n.lean.decl_name ?? "(unlinked)"}, ${n.proof.state})${n.provenance === "from-note" ? " [FROZEN STATEMENT — do not weaken]" : ""}`;
+
+const untaggedLines = (untagged: { file: string; line: number; declName: string }[]): string[] => untagged.length
+  ? ["", "UNTAGGED DECLARATIONS STILL HOLDING `sorry` (open work too: a result built on one is not proved until it is closed; the run cannot finish while any remains):",
+      ...untagged.map((d) => `- ${d.declName} (${d.file}:${d.line})`)]
+  : [];
+
 /**
  * A compact context string for the filler: the open nodes (with their frozen statements to
  * PRESERVE) and the environment. The FOCUS nodes of this round carry their full statement and,
@@ -196,40 +261,50 @@ export function renderFillerContext(
   untagged: { file: string; line: number; declName: string }[] = [],
   proofTexById: ReadonlyMap<string, string> = new Map(),
 ): string {
-  const open = graph.nodes.filter(
-    (n) => (n.kind === "theorem" || n.kind === "lemma") && !isUndeliveredNode(n) && n.proof.state !== "complete",
-  );
-  const openIds = new Set(open.map((n) => n.id));
-  const usesOf = (id: string) => [...new Set(graph.edges
-    .filter((e) => (e.kind === "statement-uses" || e.kind === "proof-uses") && e.from === id)
-    .map((e) => e.to))];
-  const openDeps = (id: string) => usesOf(id).filter((d) => openIds.has(d)).length;
-  const ranked = open.map((n, i) => ({ n, i, deps: openDeps(n.id) })).sort((a, b) => a.deps - b.deps || a.i - b.i).map((x) => x.n);
-  const focus = ranked.slice(0, FOCUS_PER_ROUND);
-  const rest = ranked.slice(FOCUS_PER_ROUND);
-  const head = (n: FormalizationGraph["nodes"][number]) =>
-    `- ${n.id} (${n.kind}, ${n.lean.decl_name ?? "(unlinked)"}, ${n.proof.state})${n.provenance === "from-note" ? " [FROZEN STATEMENT — do not weaken]" : ""}`;
+  const { focus, rest } = openWork(graph);
   const lines: string[] = ["OPEN WORK — FOCUS THIS ROUND (leaf-first; full statement, and the proof roadmap of the spec of record where it has one):"];
   for (const n of focus) {
-    const uses = usesOf(n.id);
-    lines.push(`${head(n)}: ${n.nl.statement}${uses.length ? `  uses: ${uses.join(", ")}` : ""}`);
+    const uses = usesOf(graph, n.id);
+    lines.push(`${nodeHead(n)}: ${n.nl.statement}${uses.length ? `  uses: ${uses.join(", ")}` : ""}`);
     const roadmap = proofTexById.get(n.id) ?? (n.obj_id ? proofTexById.get(n.obj_id) : undefined);
     if (roadmap?.trim()) lines.push(`  PROOF ROADMAP (proof_tex): ${roadmap.trim()}`);
   }
   if (rest.length) {
     lines.push("", "OTHER OPEN WORK (by id; take one up only when every focus node is blocked — its statement is its Lean declaration):");
-    for (const n of rest) lines.push(head(n));
+    for (const n of rest) lines.push(nodeHead(n));
   }
-  if (untagged.length) {
-    lines.push("", "UNTAGGED DECLARATIONS STILL HOLDING `sorry` (open work too: a result built on one is not proved until it is closed; the run cannot finish while any remains):");
-    for (const d of untagged) lines.push(`- ${d.declName} (${d.file}:${d.line})`);
-  }
+  lines.push(...untaggedLines(untagged));
   const setups = graph.nodes.filter((n) => n.kind === "setup");
   if (setups.length) {
     lines.push("", "ENVIRONMENT (one line each; the Lean `@env` declaration is the full world):");
     for (const s of setups) lines.push(`- ${s.id}: ${oneLine(s.nl.statement)}${s.setup?.required_modules.length ? `  (modules: ${s.setup.required_modules.join(", ")})` : ""}`);
   }
   return lines.join("\n");
+}
+
+/** The next message of a filler conversation: what is open now, by name. The rules, the statements,
+ *  the roadmaps and the environment are in its first message. */
+function renderContinuation(graph: FormalizationGraph, untagged: { file: string; line: number; declName: string }[], directiveBlock: string): string {
+  const { focus, rest } = openWork(graph);
+  return [
+    "=== F3 PROOF FILL ===",
+    "=== NEXT SESSION, SAME CONVERSATION ===",
+    "Your last reply was recorded; the pipeline has not built your Lean unless a directive below shows diagnostics. Take up",
+    "the next session's work now, from where you stopped: the rules of the first message still bind, and its statements and",
+    "roadmaps are unchanged. Use what you have already read and tried; open a file again only for a part you have not seen or",
+    "that has changed since. If you would stop at a blocker you already stopped at, close something else or escalate it now.",
+    "",
+    directiveBlock
+      ? "The directive below replaces every earlier one in this conversation."
+      : "No orchestrator directive is in force now: one given earlier in this conversation no longer applies.",
+    directiveBlock,
+    "OPEN WORK — FOCUS (statements and roadmaps as in the first message):",
+    ...(focus.length ? focus.map(nodeHead) : ["- none: every node's proof is complete"]),
+    ...(rest.length ? ["", `OTHER OPEN WORK (only when every focus node is blocked): ${rest.map((n) => n.id).join(", ")}`] : []),
+    ...untaggedLines(untagged),
+    "",
+    "End as before: the final build of the edited modules, then ONLY the JSON object, covering this session's work alone.",
+  ].filter((l, i, a) => l !== "" || a[i - 1] !== "").join("\n");
 }
 
 /** `proof_tex` of every core statement, by id (empty when the core cannot be read: the
@@ -267,9 +342,11 @@ async function proofRoadmaps(corePath: string | undefined): Promise<Map<string, 
  */
 export async function runFiller(args: {
   ctx: { repoRoot: string; qid: string; toolkit?: ToolkitConfig };
-  deps: { runCodex: (o: CodexRunInput) => Promise<{ stdout: string; stderr: string }> };
+  deps: { runCodex: (o: CodexRunInput) => Promise<CodexRunResult> };
   graph: FormalizationGraph;
   leanDir: string;
+  /** The previous call's conversation, continued when it still fits (`fillerSessionContinues`). */
+  session?: FillerSession | null;
   corePath?: string;
   promptPath?: string;
   /** Load-bearing orchestrator PROOF hint (lemma names / tactic strategy / Mathlib API),
@@ -306,6 +383,7 @@ export async function runFiller(args: {
       : "";
   const priorSessionsBlock =
     args.priorSessions && args.priorSessions.trim().length > 0 ? args.priorSessions.trim() + "\n" : "";
+  const untagged = await untaggedSorryDecls(args.leanDir);
   // The first line names the LOGICAL stage (the loop runs every fill in the F2.5 slot): the
   // transcript and token ledgers key on it. The statements and the proof roadmaps of this
   // round's focus nodes are ON THE PAGE (from the typed core, by node id); the core itself is
@@ -316,7 +394,7 @@ export async function runFiller(args: {
     "",
     directiveBlock,
     priorSessionsBlock,
-    renderFillerContext(args.graph, await untaggedSorryDecls(args.leanDir), await proofRoadmaps(args.corePath)),
+    renderFillerContext(args.graph, untagged, await proofRoadmaps(args.corePath)),
     "",
     librarySearchPromptBlock(args.ctx),
     "",
@@ -329,12 +407,14 @@ export async function runFiller(args: {
     "Return ONLY the JSON object specified in the prompt.",
   ].filter(Boolean).join("\n");
 
-  const out = await dispatchAgent({
+  const focus = focusKey(args.graph);
+  const dispatch = (message: string, resume?: CodexSession) => dispatchAgent({
     ctx: args.ctx,
     deps: args.deps,
     stage: "3",
     label: "F3 proof filler",
-    prompt,
+    prompt: message,
+    ...(resume ? { resume } : {}),
     promptSources: [promptFile, ...(args.corePath ? [args.corePath] : []), args.leanDir],
     model: MODELS.codexKernel,
     reasoningEffort: "medium",
@@ -347,6 +427,24 @@ export async function runFiller(args: {
     // The reply is one JSON object of the prompt's OUTPUT shape by construction.
     outputSchema: FILLER_OUTPUT_SCHEMA,
   });
+  let continued = fillerSessionContinues(args.session, focus) ? args.session : null;
+  let out: CodexRunResult;
+  if (continued) {
+    try {
+      out = await dispatch(renderContinuation(args.graph, untagged, directiveBlock), continued.codex);
+    } catch (err) {
+      // a failure of the account is no failure of the conversation: a new session would meet it too
+      if (err instanceof CodexAuthError || isSpentAccountFailure(err instanceof Error ? err.message : String(err))) throw err;
+      console.warn(`[f3] filler session ${continued.codex.id} could not be continued, starting a new one: ${(err instanceof Error ? err.message : String(err)).slice(0, 300)}`);
+      continued = null;
+      out = await dispatch(prompt);
+    }
+  } else {
+    out = await dispatch(prompt);
+  }
+  const session: FillerSession | undefined = out.session && {
+    codex: out.session, calls: (continued?.calls ?? 0) + 1, focus: continued?.focus ?? focus,
+  };
   // Mirror the reviewer's parse boundary (runUnit → `unparsable-output`): a throw here would
   // unwind through the proof-review loop — which has no stage-level catch — and abort the whole
   // run on one flaky model reply. Escalate as a structured, resumable outcome instead; the raw
@@ -468,5 +566,5 @@ export async function runFiller(args: {
     graph = markUnreviewed(graph, parentId); // the parent gained a hypothesis → re-review
   }
 
-  return { graph, escalate: parsed.escalate ?? null, summary: parsed.summary ?? "" };
+  return { graph, escalate: parsed.escalate ?? null, summary: parsed.summary ?? "", ...(session ? { session } : {}) };
 }

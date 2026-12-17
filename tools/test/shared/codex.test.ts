@@ -1,23 +1,23 @@
 import { spawn } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // The codex child is replaced by a scripted fake: `script(input)` decides each call's outcome.
 type Result = { stdout: string; stderr: string; exitCode: number | null; killedDueToInactivity: boolean };
-const calls: Array<{ input: string; at: number }> = [];
+const calls: Array<{ input: string; at: number; command: string }> = [];
 let script: (input: string) => Promise<Result> = async () => ok("{}");
 vi.mock("../../src/workers/spawn.js", () => ({
-  spawnWithInactivityTimeout: async (_cmd: string, _args: string[], opts: { input?: string }) => {
+  spawnWithInactivityTimeout: async (_cmd: string, args: string[], opts: { input?: string }) => {
     const input = opts.input ?? "";
-    calls.push({ input, at: Date.now() });
+    calls.push({ input, at: Date.now(), command: args.at(-1) ?? "" });
     return await script(input);
   },
 }));
 
 import { CodexAuthError, CODEX_AUTH_OK_FILE, fatalCodexAuthReason, resetCodexAuthForTest, warmCodexHomeUnderLock } from "../../src/shared/codex_auth.js";
-import { effectiveSandboxMode, isTransientCodexFailure, resolveCodexSandboxMode, runCodex, setCodexSpawnStaggerForTest,
+import { effectiveSandboxMode, isTransientCodexFailure, resolveCodexSandboxMode, runCodex, setCodexSpawnStaggerForTest, type CodexSession,
   setCodexTransientBackoffForTest, CODEX_SPAWN_STAGGER_MS, CODEX_TRANSIENT_BACKOFF_MS } from "../../src/shared/codex.js";
 import { liveChildren, registerChild, resetChildRegistryForTest } from "../../src/shared/child_registry.js";
 
@@ -99,6 +99,48 @@ describe("runCodex under a subscription login", () => {
     } finally {
       setCodexTransientBackoffForTest(CODEX_TRANSIENT_BACKOFF_MS);
     }
+  });
+
+  it("continues a recorded session: `resume` after every option, the rules not repeated, and only the new turns' tokens counted", async () => {
+    await writeFile(path.join(home, CODEX_AUTH_OK_FILE), `${new Date().toISOString()}\n`);
+    const day = path.join(home, "sessions", "2026", "12", "17");
+    await mkdir(day, { recursive: true });
+    const file = path.join(day, "rollout-2026-12-17T11-18-35-0000-id.jsonl");
+    const counters = (total: [number, number, number], last: [number, number, number]) => {
+      const u = ([input_tokens, cached_input_tokens, output_tokens]: number[]) => ({ input_tokens, cached_input_tokens, output_tokens, reasoning_output_tokens: 0, total_tokens: input_tokens! + output_tokens! });
+      return JSON.stringify({ type: "event_msg", payload: { type: "token_count", info: { total_token_usage: u(total), last_token_usage: u(last) } } });
+    };
+    const turn = async (input: string, counter: string, head = "") => {
+      await appendFile(file, `${head}${JSON.stringify({ type: "response_item", payload: { text: input } })}\n${counter}\n`);
+      return ok("{}");
+    };
+    script = (input) => turn(input, counters([100, 0, 10], [100, 0, 10]), `${JSON.stringify({ type: "session_meta", payload: { id: "the-id" } })}\n`);
+    const used: number[][] = [];
+    const run = (prompt: string, resume?: CodexSession) => runCodex({ prompt, cwd: home, leanLsp: false, ...(resume ? { resume } : {}), onUsage: (u) => used.push([u.input_tokens, u.cached_input_tokens, u.output_tokens]) });
+    const first = await run("fill the proofs");
+    expect(first.session).toEqual({ id: "the-id", file, contextTokens: 110 });
+    script = (input) => turn(input, counters([250, 105, 25], [150, 105, 15]));
+    const second = await run("go on", first.session);
+    expect(second.session).toEqual({ id: "the-id", file, contextTokens: 165 });
+    expect(used).toEqual([[100, 0, 10], [150, 105, 15]]);
+    expect(calls[0]!.command).not.toContain("resume");
+    expect(calls[1]!.command.endsWith(" resume 'the-id' -")).toBe(true);
+    expect(calls[0]!.input).toContain("[Machine rules]");
+    expect(calls[1]!.input).not.toContain("[Machine rules]");
+    // an empty reply is retried in the session; each attempt's tokens are counted once
+    setCodexTransientBackoffForTest([5, 5]);
+    try {
+      used.length = 0;
+      let n = 0;
+      script = async (input) => ({ ...(await turn(input, n ? counters([600, 400, 50], [200, 160, 15]) : counters([400, 240, 35], [150, 135, 10]))), stdout: n++ ? "{}" : "" });
+      await runCodex({ prompt: "go on", cwd: home, leanLsp: false, resume: second.session, outputSchema: { type: "object" }, onUsage: (u) => used.push([u.input_tokens, u.cached_input_tokens, u.output_tokens]) });
+      expect(used).toEqual([[150, 135, 10], [200, 160, 15]]);
+    } finally {
+      setCodexTransientBackoffForTest(CODEX_TRANSIENT_BACKOFF_MS);
+    }
+    // a message the session's rollout does not hold went out without the conversation
+    script = async () => ok("{}");
+    await expect(run("go on", second.session)).rejects.toThrow("was not continued");
   });
 
   it("runs ONE warm-up call before a fan-out, and none for the next fan-out", async () => {

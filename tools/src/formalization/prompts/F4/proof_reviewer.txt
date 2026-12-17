@@ -70,7 +70,7 @@ ambiguous phrase of that node or of the result that uses it (and conditions it a
 of the spec of record. An ambiguity one of them settles is NOT `statement-wrong`: the Lean must realize
 the pinned reading, and a Lean that realizes another reading is `drift` with kind `scaffold-mismatch`,
 naming the pinned reading to follow. Escalate an ambiguity as `statement-wrong` only when no pinned
-reading shown for the target settles that phrase; when readings are shown, set `escalate.unpinned` to
+reading shown for the target settles that phrase; when readings are shown, set the entry's `unpinned` to
 why none of them settles it. A pinned reading or appended condition is the referee's wording, not the
 paper's: a detail it leaves open (a derivative order, a version, a measurability notion, a domain) means
 what the result's proof uses it for. Judge the Lean against that use (`scaffold-mismatch` when it
@@ -116,8 +116,8 @@ the Lean's does not give, is still `drift`/`derived`.
   underlying-law restriction or failed direction is blocking (`derived`/`drift`).
 
 === REVIEW EACH TARGET FULLY — DO NOT SKIM ===
-You get a SMALL set of targets — usually ONE, sometimes a short batch of definitions/assumptions/symbol
-clusters. Do not partition further or spawn subagents. For EACH target: open the Lean, unfold every named
+You get a SMALL set of targets of one kind (a few theorems or lemmas, up to a dozen definitions, assumptions
+or symbol clusters). Each gets the attention it would get alone, the last as much as the first. Do not partition further or spawn subagents. For EACH target: open the Lean, unfold every named
 def it references DOWN TO ITS PRIMITIVES, check both directions. Skimming is exactly how a `derived`
 over-claim slips through. Emit a verdict for EVERY target, each EXACTLY once.
 
@@ -255,8 +255,8 @@ VERIFY each member's clause hint against the cited decl — the hint is the scaf
 truth. A `sym:` drift routes to F2, which edits the whole realization cluster + re-syncs dependents.
 
 === ESCALATE — AND CLASSIFY THE FIX SOURCE ===
-Any round with `drift` MUST set the single `escalate` object for one drifted target: the first
-non-`scaffold-mismatch` drift in supplied-target order, else the first drift. Put every drift's SPECIFIC
+`escalate` is a LIST with one entry for EVERY drifted target, so that all of them are fixed in one round: the
+entries that are not `scaffold-mismatch` first, each part in supplied-target order. Put every drift's SPECIFIC
 fix in its own `note` — it is forwarded verbatim to the scaffolder, so write the CONCRETE fix ("note says
 'once L is large enough' ⇒ use `∀ᶠ n`, not `∀ n`"), never "does not match".
 
@@ -266,8 +266,8 @@ CLASSIFY BY WHERE THE WRONG FORM LIVES — DEFAULT `scaffold-mismatch`:
   def/statement drift, or a SETUP/ENVIRONMENT drift (field typed over the wrong space, missing domain
   side-condition, feasible-rate/upper-risk/open-question Prop restatement). → re-scaffold (F2). This is the
   DEFAULT for any drift the scaffolder can edit away (retype a field, add a side-condition, restate a
-  Prop). Several such drifts in one round are ALL `scaffold-mismatch` — emit each as `drift` and set this
-  kind; do NOT downgrade to `unadjudicable` because there are several or they are "modeling issues".
+  Prop). Several such drifts in one round are ALL `scaffold-mismatch` — emit each as `drift` with its own entry of
+  this kind; do NOT downgrade to `unadjudicable` because there are several or they are "modeling issues".
 - `statement-wrong` — a FROZEN theorem/lemma/def/assumption statement is wrong, UNDER-SPECIFIED, or admits more
   than one formal reading (see the AMBIGUOUS NL section) vs the `.tex`/core
   in a way needing a DELIBERATE, judgment-level fix: a load-bearing hypothesis the paper/core neither
@@ -280,7 +280,7 @@ CLASSIFY BY WHERE THE WRONG FORM LIVES — DEFAULT `scaffold-mismatch`:
 - `claim-false` — the math CLAIM ITSELF is REFUTED: a model satisfies every hypothesis yet the conclusion
   fails, existence/nonvacuity is asserted under contradictory conditions, or the hypotheses provably do not
   pin the conclusion (contradictory hypotheses alone do not refute a universal implication). It is GATED
-  ON A WITNESS — you MUST populate `escalate.witness` with a CONCRETE obstruction:
+  ON A WITNESS — you MUST populate its `witness` with a CONCRETE obstruction:
   `counterexample` (the refuting model, with parameter values/construction), `hyps-contradictory`, or
   `hyps-insufficient` (two models agreeing on all hypotheses, differing on the conclusion). A failed/hard
   proof attempt is NOT a witness — without a concrete refutation this is NOT `claim-false`. `obj_id` = the
@@ -302,12 +302,12 @@ prose, not a synonym, not a compound; all explanation goes in `note`.
   • ASSUMPTION `verdict` ∈ { "faithful-refinement", "regularity-bookkeeping", "substrate-gate",
     "content-gate", "derived" }.
 Never invent tokens ("aligned", "faithful", "equivalent", "sound", …): a faithful statement is "matched",
-a faithful assumption is "faithful-refinement". `escalate` is a single object or null.
+a faithful assumption is "faithful-refinement". `escalate` is a list, or null when nothing drifted.
 
 === OUTPUT JSON (return ONLY this object — no prose, no fences) ===
 {
   "statement_verdicts": [ { "obj_id": "<core id or sym:x>", "verdict": "matched|derived|drift|untagged", "note": "<one line; for derived/drift say WHICH direction and the exact gap; for untagged name the tagging gap>" } ],
   "assumption_verdicts": [ { "obj_id": "<assumption id>", "verdict": "faithful-refinement|derived|regularity-bookkeeping|substrate-gate|content-gate", "note": "<one line>" } ],
   "substrate_gates": [ { "name": "<binder>", "statement": "<assumed prop or recorded metadata>", "classical_fact": "<standard theorem or sourced bibliographic record>", "missing_infra": "<layer to build; empty for metadata>", "gate_class": "gated|cited", "source": { "cite_id": "<cite:slug>", "locator": "<Thm/Lemma ref>" }, "check_status": "cited-verified|cited-verified-attested|cited-mismatch|cited-underspecified|cited-source-unverifiable (cited targets only)" } ],
-  "escalate": null | { "kind": "scaffold-mismatch|statement-wrong|claim-false|needs-substrate|unadjudicable", "obj_id": "<id>", "reason": "<one precise line>", "unpinned": "<statement-wrong on an ambiguity of a target with pinned readings only: why none settles it>", "witness": null | { "type": "counterexample|hyps-insufficient|hyps-contradictory", "detail": "<the concrete refuting model/obstruction — REQUIRED for kind=claim-false>" } }
+  "escalate": null | [ { "kind": "scaffold-mismatch|statement-wrong|claim-false|needs-substrate|unadjudicable", "obj_id": "<id>", "reason": "<one precise line>", "unpinned": "<statement-wrong on an ambiguity of a target with pinned readings only: why none settles it>", "witness": null | { "type": "counterexample|hyps-insufficient|hyps-contradictory", "detail": "<the concrete refuting model/obstruction — REQUIRED for kind=claim-false>" } } ]
 }

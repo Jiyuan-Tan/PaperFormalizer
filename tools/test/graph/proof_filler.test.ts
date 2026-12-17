@@ -6,9 +6,9 @@ import { join } from "node:path";
 import { createEmptyGraph } from "../../src/graph/store.js";
 import { addNode, addEdge, setProof } from "../../src/graph/mutate.js";
 import { nodeIdToObjId } from "../../src/graph/from_note.js";
-import { runFiller } from "../../src/formalization/proof_filler.js";
+import { FILLER_SESSION_CONTEXT_MAX, runFiller, type FillerSession } from "../../src/formalization/proof_filler.js";
 import { WORKER_BUILD_INACTIVITY_MS } from "../../src/framework/agent_dispatch.js";
-import type { CodexRunInput } from "../../src/shared/codex.js";
+import type { CodexRunInput, CodexRunResult } from "../../src/shared/codex.js";
 
 // The filler dispatches a WRITE-CAPABLE agent, so it must never run on a degraded prompt: the
 // base prompt carries the no-axiom / disclosure / frozen-statement contract. Point every test at
@@ -255,5 +255,86 @@ describe("filler context — the page carries this round's work, not every open 
     expect(prompt).not.toContain(corePath);
     expect(prompt).toContain("do not read the typed core");
     expect(schema).toMatchObject({ type: "object", required: ["added_assumptions", "escalate", "printed_step_fixes", "summary"] });
+  });
+});
+
+describe("one filler conversation serves several calls", () => {
+  const reply = JSON.stringify({ added_assumptions: [], escalate: null, printed_step_fixes: [], summary: "s" });
+  const file = join(fillerRepoRoot, "rollout.jsonl");
+  const codex = { id: "sid", file, contextTokens: 90_000 };
+  /** One call on `session`; `fail` is what a continued call throws. */
+  async function call(session: FillerSession | null, opts: { graph?: ReturnType<typeof fixture>; fail?: Error; contextTokens?: number; directive?: string | null } = {}) {
+    await writeFile(file, "");
+    const sent: CodexRunInput[] = [];
+    const r = await runFiller({
+      ctx, promptPath: realPromptPath, leanDir: "/repo/lean", graph: opts.graph ?? fixture(), session, directive: opts.directive === undefined ? "use Fubini" : opts.directive,
+      deps: { runCodex: async (i): Promise<CodexRunResult> => {
+        sent.push(i);
+        if (i.resume && opts.fail) throw opts.fail;
+        return { stdout: reply, stderr: "", session: { ...codex, contextTokens: opts.contextTokens ?? codex.contextTokens } };
+      } },
+    });
+    return { sent, session: r.session! };
+  }
+
+  it("the next call goes on in it with a short message, up to three calls; then a new one starts", async () => {
+    const one = await call(null);
+    expect(one.sent[0]!.resume).toBeUndefined();
+    const two = await call(one.session);
+    expect(two.sent[0]!.resume).toEqual(codex);
+    // the ledgers key a call's stage on the first line
+    expect(two.sent[0]!.prompt.startsWith("=== F3 PROOF FILL ===\n")).toBe(true);
+    expect(two.sent[0]!.prompt).toContain("- t1 (theorem, t1_thm, sorry) [FROZEN STATEMENT — do not weaken]");
+    expect(two.sent[0]!.prompt).toContain("use Fubini");
+    expect(two.sent[0]!.prompt.length).toBeLessThan(one.sent[0]!.prompt.length / 5);
+    expect(two.sent[0]!.outputSchema).toEqual(one.sent[0]!.outputSchema);
+    const three = await call(two.session);
+    expect(three.sent[0]!.resume).toEqual(codex);
+    expect(three.session.calls).toBe(3);
+    const four = await call(three.session);
+    expect(four.sent[0]!.resume).toBeUndefined();
+    expect(four.session.calls).toBe(1);
+  });
+
+  it("the directive in force is stated every time: a new one replaces the earlier, a cleared one is withdrawn", async () => {
+    const one = await call(null);
+    const changed = (await call(one.session, { directive: "use Tonelli" })).sent[0]!;
+    expect(changed.resume).toEqual(codex);
+    expect(changed.prompt).toContain("replaces every earlier one");
+    expect(changed.prompt).toContain("use Tonelli");
+    const cleared = (await call(one.session, { directive: null })).sent[0]!;
+    expect(cleared.resume).toEqual(codex);
+    expect(cleared.prompt).toContain("No orchestrator directive is in force now");
+  });
+
+  it("a new one starts when the context is large or the focus is another; a repair with no open node left goes on", async () => {
+    const full = await call(null, { contextTokens: FILLER_SESSION_CONTEXT_MAX });
+    expect((await call(full.session)).sent[0]!.resume).toBeUndefined();
+    const one = await call(null);
+    const other = addNode(fixture(), { id: "l1", kind: "lemma", provenance: "from-note", nl_statement: "new", tex_anchor: "" });
+    expect((await call(one.session, { graph: other })).sent[0]!.resume).toBeUndefined();
+    const repair = await call(one.session, { graph: setProof(fixture(), "t1", "complete", 0) });
+    expect(repair.sent[0]!.resume).toEqual(codex);
+  });
+
+  it("a session that cannot be continued is replaced by a new one; a spent account is not", async () => {
+    const one = await call(null);
+    const lost = await call(one.session, { fail: new Error("codex exited 1. stderr-tail=no rollout found") });
+    expect(lost.sent.map((i) => Boolean(i.resume))).toEqual([true, false]);
+    expect(lost.sent[1]!.prompt).toBe(one.sent[0]!.prompt);
+    expect(lost.session.calls).toBe(1);
+    await expect(call(one.session, { fail: new Error("codex exited 1. stderr-tail=You've hit your usage limit.") })).rejects.toThrow("usage limit");
+  });
+
+  it("PAPERFORMALIZER_FILLER_SESSION_CALLS=1 gives every call its own session", async () => {
+    const one = await call(null);
+    process.env.PAPERFORMALIZER_FILLER_SESSION_CALLS = "1";
+    try {
+      expect((await call(one.session)).sent[0]!.resume).toBeUndefined();
+      process.env.PAPERFORMALIZER_FILLER_SESSION_CALLS = "none";
+      await expect(call(null)).rejects.toThrow("PAPERFORMALIZER_FILLER_SESSION_CALLS"); // before a call is paid
+    } finally {
+      delete process.env.PAPERFORMALIZER_FILLER_SESSION_CALLS;
+    }
   });
 });

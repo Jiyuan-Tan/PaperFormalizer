@@ -113,11 +113,32 @@ export interface CodexRunInput {
   /** Ignore inherited user config while retaining CODEX_HOME authentication.
    * Cold referees use this so user MCP/tool settings cannot widen the call. */
   ignoreUserConfig?: boolean;
-  /** Receives exact cumulative usage from this Codex session, including native subagents. */
+  /** Continue this earlier session with `prompt` as its next message (`codex exec resume`), the whole
+   *  conversation so far as its context; the machine rules are in it already. The session must have
+   *  been recorded under the active Codex home. Absent: a new session. */
+  resume?: CodexSession;
+  /** Receives exact cumulative usage from this Codex call (a resumed session's earlier calls not
+   *  counted again), including native subagents. */
   onUsage?: (usage: ModelTokenUsage) => void;
   /** Receives the login warm-up call made ahead of this call, when one was (`codexAuthProbe`): a
    *  model call of its own, which the caller's ledger records. */
   onAuthWarmUp?: (call: { model: string; duration_ms: number; success: boolean; usage: ModelTokenUsage | null }) => void;
+}
+
+/** One recorded Codex conversation, as a later call continues it (`CodexRunInput.resume`). */
+export interface CodexSession {
+  id: string;
+  /** Its rollout file: a resumed call appends to it. */
+  file: string;
+  /** Tokens the next message will find in context: the last turn's input and output. */
+  contextTokens: number;
+}
+
+/** `session` is absent when the call's rollout was not found (telemetry is best-effort). */
+export interface CodexRunResult {
+  stdout: string;
+  stderr: string;
+  session?: CodexSession;
 }
 
 const CODEX_REASONING_EFFORTS = new Set<CodexRunInput["reasoningEffort"]>([
@@ -504,7 +525,7 @@ async function codexAuthProbe(home: string, report?: CodexRunInput["onAuthWarmUp
  * one at a time while the access token is near expiry, and a dead login throws `CodexAuthError` at
  * once — never retried — after stopping the sibling calls.
  */
-export async function runCodex(input: CodexRunInput): Promise<{ stdout: string; stderr: string }> {
+export async function runCodex(input: CodexRunInput): Promise<CodexRunResult> {
   // Every codex call passes here, also one no dispatcher wraps: an over-long prompt is refused
   // before any process starts (the provider would refuse it without saying what filled it).
   assertPromptFits(input.prompt, `codex call (${input.model ?? "default model"}) "${input.prompt.trim().slice(0, 80)}…"`);
@@ -515,7 +536,7 @@ export async function runCodex(input: CodexRunInput): Promise<{ stdout: string; 
     await staggerSpawn();
     const known = subscription ? codexAuthDead(home) : undefined;
     if (known) throw known;
-    let out: { stdout: string; stderr: string };
+    let out: CodexRunResult;
     // Near the token's expiry the slot is exclusive, so only one call can hit the refresh.
     const releaseSlot = subscription ? await acquireCodexCallSlot(home) : null;
     try {
@@ -554,7 +575,7 @@ export async function runCodex(input: CodexRunInput): Promise<{ stdout: string; 
   }
 }
 
-async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; stderr: string }> {
+async function runCodexOnce(input: CodexRunInput): Promise<CodexRunResult> {
   // Put a Node satisfying `engines.node` on PATH for the shell codex spawns
   // (it runs `npx`/`lake`). Delegated to scripts/node_env.sh — the single
   // resolver shared with the skills and docs — which accepts any Node at or
@@ -610,6 +631,15 @@ async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; std
   // how far into the rollout the marker can sit: the base instructions, then the prompt (with the
   // marker at its end) as JSON — escapes at most double it
   const markerHead = 512 * 1024 + 2 * Buffer.byteLength(input.prompt);
+  // A resumed call appends to the session's rollout: its marker is past what the file held before,
+  // and the file's counters go on from the earlier calls' totals.
+  const resumed = input.resume
+    ? { file: input.resume.file, from: (await stat(input.resume.file)).size, before: (await readCodexRollout(input.resume.file))?.usage ?? null }
+    : null;
+  const findRollout = async (): Promise<string | null> =>
+    resumed
+      ? (await fileHeadContains(resumed.file, marker, resumed.from + markerHead, resumed.from)) ? resumed.file : null
+      : await findCodexSessionFile(spawnedAt, marker, markerHead);
   let started = false;
   // the call's tag, handed to its MCP server too (`leanLspCodexFlags`): what it leaves is reaped with the call
   const callTag = newCallTag();
@@ -686,10 +716,13 @@ async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; std
         ]
       : []),
     ...leanLspCodexFlags(input, callTag),
+    // last: `resume` is a subcommand of `codex exec`, and every option above is the parent's
+    ...(input.resume ? [`resume ${shellQuote(input.resume.id)} -`] : []),
   ].join(" ");
   const script = `${setup} && ${cmd}`;
 
-  const promptWithMarker = `${input.prompt}\n\n${MACHINE_RULES}\n\n${CODEX_WAIT_RULES}\n\n[${marker}] — machine tag for run-liveness tracking; ignore.`;
+  const rules = input.resume ? "" : `${MACHINE_RULES}\n\n${CODEX_WAIT_RULES}\n\n`;
+  const promptWithMarker = `${input.prompt}\n\n${rules}[${marker}] — machine tag for run-liveness tracking; ignore.`;
   return await spawnWithInactivityTimeout(bashBinary(), ["-lc", script], {
     cwd: input.cwd,
     // Carries OPENAI_API_KEY + the dedicated CODEX_HOME in api mode; identical
@@ -712,7 +745,7 @@ async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; std
         // Once the rollout carries the marker the session has started for good: stop scanning
         // every rollout under the codex home (a readdir+stat walk plus a head read of each sibling's
         // file, over NFS, on every tick for the call's whole life otherwise).
-        if (started || (started = await codexSessionStarted(spawnedAt, marker, markerHead))) return { ok: true };
+        if (started || (started = (await findRollout()) !== null)) return { ok: true };
         // A codex that is already emitting stdout/stderr has STARTED — the
         // session-rollout marker can lag a slow lean-lsp MCP cold-start, so the
         // marker alone is not a reliable startup signal. Only a codex that is
@@ -733,11 +766,15 @@ async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; std
     },
   }); } finally { if (schemaPath) await unlink(schemaPath).catch(() => {}); } })();
   // Telemetry is best-effort and must never change the model call's outcome.
+  let session: CodexSession | undefined;
+  let recorded = !resumed;
   try {
-    const sessionFile = await findCodexSessionFile(spawnedAt, marker, markerHead);
-    if (sessionFile && input.onUsage) {
-      const usage = await extractCodexTokenUsage(sessionFile);
-      if (usage) input.onUsage(usage);
+    const sessionFile = await findRollout();
+    recorded ||= sessionFile !== null;
+    const rollout = sessionFile ? await readCodexRollout(sessionFile) : null;
+    if (sessionFile && rollout) {
+      if (rollout.id) session = { id: rollout.id, file: sessionFile, contextTokens: rollout.contextTokens };
+      input.onUsage?.(resumed?.before ? subtractUsage(rollout.usage, resumed.before) : rollout.usage);
     }
   } catch (err) {
     console.warn(`[token-usage] could not read Codex usage: ${String(err)}`);
@@ -763,11 +800,9 @@ async function runCodexOnce(input: CodexRunInput): Promise<{ stdout: string; std
       redactSecrets(result.stderr),
     );
   }
-  return { stdout: result.stdout, stderr: result.stderr };
-}
-
-async function codexSessionStarted(after: number, marker: string, headBytes: number): Promise<boolean> {
-  return (await findCodexSessionFile(after, marker, headBytes)) !== null;
+  // A message that is not in the conversation it was meant for went out without that context.
+  if (!recorded) throw new CodexRunError(`codex session ${input.resume!.id} was not continued: its rollout does not hold the message`, redactSecrets(result.stdout), redactSecrets(result.stderr));
+  return { stdout: result.stdout, stderr: result.stderr, ...(session ? { session } : {}) };
 }
 
 async function findCodexSessionFile(after: number, marker: string, headBytes: number): Promise<string | null> {
@@ -783,9 +818,19 @@ async function findCodexSessionFile(after: number, marker: string, headBytes: nu
   return null;
 }
 
-/** Read the final cumulative token counter from a Codex rollout JSONL. */
-export async function extractCodexTokenUsage(file: string): Promise<ModelTokenUsage | null> {
+/** `total` without the part `before` already counted. */
+function subtractUsage(total: ModelTokenUsage, before: ModelTokenUsage): ModelTokenUsage {
+  const out = { ...total };
+  for (const k of Object.keys(out) as (keyof ModelTokenUsage)[]) out[k] = Math.max(0, total[k] - before[k]);
+  return out;
+}
+
+/** A Codex rollout JSONL: the session's id, its final cumulative token counter, and the context its
+ *  last turn left. Null when it holds no counter. */
+export async function readCodexRollout(file: string): Promise<{ id: string | null; usage: ModelTokenUsage; contextTokens: number } | null> {
   let latest: ModelTokenUsage | null = null;
+  let id: string | null = null;
+  let contextTokens = 0;
   for (const line of (await readFile(file, "utf8")).split(/\r?\n/)) {
     if (!line.trim()) continue;
     try {
@@ -793,13 +838,20 @@ export async function extractCodexTokenUsage(file: string): Promise<ModelTokenUs
         type?: string;
         payload?: {
           type?: string;
-          info?: { total_token_usage?: Partial<ModelTokenUsage> & { cache_write_input_tokens?: number } };
+          id?: string;
+          info?: {
+            total_token_usage?: Partial<ModelTokenUsage> & { cache_write_input_tokens?: number };
+            last_token_usage?: Partial<ModelTokenUsage>;
+          };
         };
       };
+      if (event.type === "session_meta") id ??= event.payload?.id ?? null;
       const raw = event.type === "event_msg" && event.payload?.type === "token_count"
         ? event.payload.info?.total_token_usage
         : undefined;
       if (!raw) continue;
+      const last = event.payload?.info?.last_token_usage;
+      contextTokens = (last?.input_tokens ?? 0) + (last?.output_tokens ?? 0);
       latest = {
         input_tokens: raw.input_tokens ?? 0,
         cached_input_tokens: raw.cached_input_tokens ?? 0,
@@ -813,7 +865,7 @@ export async function extractCodexTokenUsage(file: string): Promise<ModelTokenUs
       // Non-JSON or truncated final lines carry no usable counter.
     }
   }
-  return latest;
+  return latest && { id, usage: latest, contextTokens };
 }
 
 async function collectNewerJsonl(
@@ -841,17 +893,17 @@ async function collectNewerJsonl(
   }
 }
 
-/** Search the first `limit` bytes of a file for `needle`, a chunk at a time. The prompt — and the
+/** Search a file for `needle` from byte `from` up to byte `limit`, a chunk at a time. The prompt — and the
  * marker at its end — lands in a rollout's first records, after ~20KB of base instructions, so the
  * caller's limit covers the prompt itself: a fixed head missed the marker of every prompt past
  * ~200KB, and with it the call's token usage. */
-export async function fileHeadContains(file: string, needle: string, limit: number): Promise<boolean> {
+export async function fileHeadContains(file: string, needle: string, limit: number, from = 0): Promise<boolean> {
   try {
     const fh = await open(file, "r");
     try {
       const chunk = Buffer.alloc(256 * 1024);
       let carry = "";
-      for (let pos = 0; pos < limit;) {
+      for (let pos = from; pos < limit;) {
         const { bytesRead } = await fh.read(chunk, 0, Math.min(chunk.length, limit - pos), pos);
         if (bytesRead === 0) return false;
         const text = carry + chunk.toString("utf8", 0, bytesRead);

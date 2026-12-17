@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { createEmptyGraph } from "../../src/graph/store.js";
 import { addEdge, addNode, addAssumption, setLean } from "../../src/graph/mutate.js";
 import { graphDerivedSkeleton } from "../../src/graph/skeleton.js";
-import { runReviewer, gradeReviewerOutput, reviewerEscalations } from "../../src/formalization/proof_reviewer.js";
+import { runReviewer, gradeReviewerOutput, mergeOutputs, reviewerEscalations } from "../../src/formalization/proof_reviewer.js";
 import { pipelineLogPath, planPath, statePath } from "../../src/paths.js";
 import { setClaudeRolesForTest } from "../../src/claude_roles.js";
 import { runClaude, runClaudeRoleOnCodex } from "../../src/workers/claude.js";
@@ -657,6 +657,7 @@ describe("F4 convergence receipts", () => {
     "-- @node: d1",
     "def d1_def : Prop := True",
   ].join("\n");
+  const verdicts = (ids: string[]) => JSON.stringify({ statement_verdicts: ids.map((obj_id) => ({ obj_id, verdict: "matched", note: "ok" })), assumption_verdicts: [], substrate_gates: [], escalate: null });
   const okVerdict = (prompt: string) => {
     const objId = prompt.match(/### ([^\s(]+) \(/)?.[1];
     return JSON.stringify({ status: "ok", statement_verdicts: objId ? [{ obj_id: objId, verdict: "matched", note: "ok" }] : [], assumption_verdicts: [], substrate_gates: [], escalate: null });
@@ -803,6 +804,34 @@ describe("F4 convergence receipts", () => {
     expect(Object.keys(next.r.graph.convergenceReview!).sort()).toEqual(["d1", "l1", "t1"]);
   });
 
+  it.each([
+    { label: "whose worker dies", reply: (): string => { throw new Error("worker killed: inactivity timeout"); }, alone: 6 },
+    { label: "whose reply does not parse", reply: () => "no JSON here", alone: 6 },
+    { label: "that omits a target", reply: (ids: string[]) => verdicts(ids.slice(0, -1)), alone: 1 },
+  ])("groups targets by stakes; a group $label leaves only the open targets to calls of their own, and no finding", async ({ reply, alone }) => {
+    await writeFile(join(root, "T1.lean"), LEAN);
+    let g = createEmptyGraph("q");
+    const add = (kind: "theorem" | "lemma" | "definition", prefix: string, n: number, decl: string) => {
+      for (let i = 1; i <= n; i++) g = setLean(addNode(g, { id: `${prefix}${i}`, kind, provenance: "from-note", nl_statement: `claim ${prefix}${i}`, tex_anchor: "" }), `${prefix}${i}`, decl, "T1.lean");
+    };
+    add("theorem", "t", 4, "t1_thm");
+    add("lemma", "l", 7, "l1_lemma");
+    add("definition", "d", 13, "d1_def");
+    const sizes: number[] = [];
+    const { r } = await round(g, root, (prompt, peer) => {
+      const ids = [...prompt.matchAll(/### ([^\s(]+) \(/g)].map((m) => m[1]!);
+      if (peer === "codex") sizes.push(ids.length);
+      return ids.length === 6 && peer === "codex" ? reply(ids) : verdicts(ids);
+    });
+    // 4 theorems, 7 lemmas, 13 definitions: one of each is left over
+    expect(sizes.filter((n, i) => n > 1 && sizes.indexOf(n) === i).sort((a, b) => a - b)).toEqual([3, 6, 12]);
+    expect(sizes.filter((n) => n === 1)).toHaveLength(3 + alone);
+    expect(r.failedUnits).toBeUndefined();
+    expect(r.blocking).toEqual([]);
+    expect(r.escalate).toBeNull();
+    expect(Object.keys(r.graph.convergenceReview!)).toHaveLength(24);
+  });
+
   it("a spent claude account pays for no codex review and ends the pass: units not yet dispatched are reported failed, not sent", async () => {
     await writeFile(join(root, "T1.lean"), LEAN);
     const ids = Array.from({ length: 10 }, (_, i) => `t${i + 1}`);
@@ -814,7 +843,7 @@ describe("F4 convergence receipts", () => {
     });
     expect(seen.filter((s) => s.startsWith("codex:"))).toEqual([]);
     expect(seen.length).toBeLessThanOrEqual(6); // the units already under way
-    expect(r.failedUnits).toHaveLength(ids.length);
+    expect(r.failedUnits!.flatMap((u) => u.targets)).toHaveLength(ids.length);
     expect(r.failedUnits!.every((u) => u.error.includes("usage limit"))).toBe(true);
     expect(r.blocking).toEqual([]);
   });
@@ -863,27 +892,30 @@ describe("F4 convergence receipts", () => {
 });
 
 describe("one review pass reports every unit's escalation", () => {
-  it("runReviewer returns the escalations of every per-node unit of a delta pass", async () => {
+  const entry = (id: string) => ({ kind: "statement-wrong", obj_id: id, reason: `the frozen wording of ${id} permits both readings` });
+
+  it("runReviewer returns the escalations of every unit of a delta pass, and every one of a unit's list", async () => {
     let g = createEmptyGraph("q");
-    for (const id of ["t1", "t2"]) {
+    for (const id of ["t1", "t2", "t3", "t4"]) {
       g = addNode(g, { id, kind: "theorem", provenance: "from-note", nl_statement: `claim ${id}`, tex_anchor: "" });
       g = setLean(g, id, "t1_thm", "T1.lean");
     }
     const r = await runReviewer({
       ctx,
       deps: { runCodex: async (o) => {
-        const id = String((o as { prompt?: string }).prompt ?? "").includes("### T-2") ? "T-2" : "T-1";
+        const ids = [...o.prompt.matchAll(/### (T-\d) \(/g)].map((m) => m[1]!);
         return { stdout: JSON.stringify({
           status: "flagged",
-          statement_verdicts: [{ obj_id: id, verdict: "drift", note: "n" }],
+          statement_verdicts: ids.map((id) => ({ obj_id: id, verdict: "drift", note: "n" })),
           assumption_verdicts: [],
           substrate_gates: [],
-          escalate: { kind: "statement-wrong", obj_id: id, reason: `the frozen wording of ${id} permits both readings` },
+          // the single call answers in the older one-object form
+          escalate: ids.length > 1 ? ids.map(entry) : entry(ids[0]!),
         }), stderr: "" };
       } },
       graph: g,
       skeleton: graphDerivedSkeleton(g),
-      dirty: ["t1", "t2"],
+      dirty: ["t1", "t2", "t3", "t4"],
       hashes: {},
       mode: "delta",
       corePath: sharedCorePath,
@@ -891,7 +923,14 @@ describe("one review pass reports every unit's escalation", () => {
       leanDir: sharedCoreRoot,
     });
     expect(r.escalate).not.toBeNull();
-    expect(reviewerEscalations(r).map((e) => e.obj_id).sort()).toEqual(["T-1", "T-2"]);
+    expect(reviewerEscalations(r).map((e) => e.obj_id).sort()).toEqual(["T-1", "T-2", "T-3", "T-4"]);
+  });
+
+  it("an empty list raises nothing and hides no other unit's entry; a list of one `unadjudicable` is that escalation", () => {
+    const out = (escalate: unknown) => ({ statement_verdicts: [{ obj_id: "T-1", verdict: "drift" }], assumption_verdicts: [], substrate_gates: [], escalate }) as never;
+    expect(gradeReviewerOutput(out([])).escalate).toBeNull();
+    expect(gradeReviewerOutput(mergeOutputs(out([]), out([entry("T-1")]))).escalate).toMatchObject({ kind: "statement-wrong" });
+    expect(gradeReviewerOutput(out([{ ...entry("T-1"), kind: "unadjudicable" }])).escalate).toMatchObject({ kind: "unadjudicable", obj_id: "T-1" });
   });
 });
 

@@ -14,7 +14,7 @@ import { statePath } from "../paths.js";
 import { extractJsonObject } from "../judgment.js";
 import type { PipelineContext, Stage } from "../types.js";
 import type { StageDeps } from "../pipeline_support.js";
-import type { CodexRunInput } from "../shared/codex.js";
+import type { CodexRunInput, CodexRunResult } from "../shared/codex.js";
 import type { ClaudeRunInput } from "../workers/claude.js";
 import { claudeRoleModel } from "../claude_roles.js";
 import { PROMPT_INPUT_MAX, PromptTooLongError, assertPromptFits, promptSections } from "../shared/prompt_budget.js";
@@ -51,6 +51,8 @@ export interface DispatchAgentArgs {
   productionWrite?: boolean;
   /** Forwarded to runCodex: the reply must be one JSON object of this schema. */
   outputSchema?: Record<string, unknown>;
+  /** Forwarded to runCodex: continue this session instead of starting one. */
+  resume?: CodexRunInput["resume"];
 }
 
 /** What a prompt may weigh and still go out as one message (the provider's limit is 1,048,576 characters). */
@@ -108,7 +110,7 @@ async function refuseOverlongPrompt(args: DispatchId, prompt: string, model: str
   }
 }
 
-export async function dispatchAgent(args: DispatchAgentArgs): Promise<{ stdout: string; stderr: string }> {
+export async function dispatchAgent(args: DispatchAgentArgs): Promise<CodexRunResult> {
   if (args.prompt.trim().length === 0) {
     throw new Error(
       `dispatch '${args.label}' (stage ${args.stage}) resolved to an EMPTY prompt — refusing to dispatch. ` +
@@ -122,7 +124,8 @@ export async function dispatchAgent(args: DispatchAgentArgs): Promise<{ stdout: 
     status: "dispatch",
     duration_ms: 0,
     model: args.model,
-    message: `${args.label}: prompt ${Buffer.byteLength(args.prompt, "utf8")} bytes from [${args.promptSources.join(", ")}]`,
+    message: `${args.label}: prompt ${Buffer.byteLength(args.prompt, "utf8")} bytes from [${args.promptSources.join(", ")}]` +
+      (args.resume ? `, continuing session ${args.resume.id} (${args.resume.contextTokens} tokens in context)` : ""),
   });
   const out = await args.deps.runCodex({
     prompt,
@@ -137,6 +140,7 @@ export async function dispatchAgent(args: DispatchAgentArgs): Promise<{ stdout: 
     ...(args.ignoreUserConfig !== undefined ? { ignoreUserConfig: args.ignoreUserConfig } : {}),
     ...(args.productionWrite !== undefined ? { productionWrite: args.productionWrite } : {}),
     ...(args.outputSchema !== undefined ? { outputSchema: args.outputSchema } : {}),
+    ...(args.resume !== undefined ? { resume: args.resume } : {}),
   });
   await appendPipelineLog(args.ctx, {
     stage: args.stage,
