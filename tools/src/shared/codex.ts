@@ -397,6 +397,12 @@ export class CodexRunError extends Error {
   }
 }
 
+/** A spent usage window or quota, of a codex or a claude account (`claudeQuotaReason` words a claude
+ *  one so): no call on the account passes until the window resets or the account is switched. */
+export function isSpentAccountFailure(text: string): boolean {
+  return /usage limit|session limit|quota (?:exceeded|exhausted)|exceeded your current quota|insufficient_quota|purchase more credits/i.test(text);
+}
+
 /**
  * Server-side conditions that clear on their own within minutes: the model pool at
  * capacity, a 5xx from the API, a 429 rate limit, a dropped connection. NOT a usage-limit / quota exhaustion
@@ -405,7 +411,7 @@ export class CodexRunError extends Error {
 export function isTransientCodexFailure(text: string): boolean {
   // A dead login is fatal: codex's own reconnect lines around it must not make it look like a blip.
   if (fatalCodexAuthReason(text)) return false;
-  if (/usage limit|session limit|quota (?:exceeded|exhausted)|exceeded your current quota|insufficient_quota|purchase more credits/i.test(text)) return false;
+  if (isSpentAccountFailure(text)) return false;
   return /at capacity|overloaded|\b429 Too Many Requests|temporarily unavailable|api_error_status[^\n]*5\d\d|\b(?:HTTP|status)[^\n]{0,20}\b50[234]\b|ECONNRESET|ETIMEDOUT|stream disconnected|connection (?:reset|closed) before/i.test(
     text,
   );

@@ -260,6 +260,32 @@ describe("proof-review loop — budgets, worker failures and the basis ledger", 
     expect((twice as { reason: string }).reason).toContain("[reviewer-worker-failure]");
   });
 
+  it("F4's failures are counted on their own: the clean F3 review before every F4 pass does not reset them", async () => {
+    let f4 = 0;
+    const outcome = await base({
+      review: async (s, mode) => {
+        if (mode !== "convergence") return okReview(s.graph);
+        if (++f4 > 5) throw new Error("F4 kept repeating");
+        return { ...okReview(s.graph), failedUnits: [{ label: "t1", targets: ["t1"], error: "worker killed: inactivity timeout" }] };
+      },
+    });
+    expect(f4).toBe(2);
+    expect(outcome).toMatchObject({ status: "escalate", route: "hint", phase: "4" });
+    expect((outcome as { reason: string }).reason).toContain("[reviewer-worker-failure]");
+  });
+
+  it("a reviewer's spent account halts on the first pass, with the reset time: a repeat cannot pass", async () => {
+    let f4 = 0;
+    const error = "claude failed: claude usage limit reached — wait for the window to reset or switch the account (exit 1). stdout-tail=You've hit your weekly limit · resets Nov 13, 2am";
+    const outcome = await base({
+      review: async (s, mode) => (mode !== "convergence" ? okReview(s.graph) : (f4++, { ...okReview(s.graph), failedUnits: [{ label: "t1", targets: ["t1"], error }] })),
+    });
+    expect(f4).toBe(1);
+    expect(outcome).toMatchObject({ status: "escalate", route: "hint", phase: "4" });
+    expect((outcome as { reason: string }).reason).toContain("[reviewer-account-spent]");
+    expect((outcome as { reason: string }).reason).toContain("resets Nov 13, 2am");
+  });
+
   it("a drift flagged while proofs are filled routes back through the statement gate like a Phase-A drift, instead of halting as a hint", async () => {
     const { phase3Drift } = await import("../../src/formalization/dispatcher.js");
     let delta = 0;

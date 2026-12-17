@@ -16,7 +16,7 @@ import type { ReviewBasisLedger } from "../graph/review_scope.js";
 import type { GraphSkeletonRow } from "../graph/skeleton.js";
 import type { FormalizationGraph } from "../graph/types.js";
 import { writeJsonAtomic } from "../shared/json_atomic.js";
-import type { CodexRunInput } from "../shared/codex.js";
+import { isSpentAccountFailure, type CodexRunInput } from "../shared/codex.js";
 import type { ClaudeRunInput } from "../workers/claude.js";
 import { appendPipelineLog } from "../log.js";
 import { loadState, saveState } from "../state.js";
@@ -773,12 +773,22 @@ export async function runProofReviewLoop(args: {
     await persistBasis();
   };
   // A review unit's worker failed (never a dead login — that throws): its targets stay
-  // unreviewed and the pass is repeated once; a second failure in a row halts.
-  let reviewFailures = 0;
+  // unreviewed and the pass is repeated once; a second failure in a row of the same phase's
+  // review halts. Counted per phase: the F3 review runs before every F4 pass, and its clean
+  // passes are no evidence that F4's reviewers work (2026-11-11: 15 F4 passes in a row on a
+  // spent claude account, each paying the codex half again). A spent account halts at once —
+  // a repeat cannot pass.
+  const reviewFailures: Partial<Record<ProofReviewPhase, number>> = {};
   const workerFailure = (r: ReviewerResult, phase: ProofReviewPhase): LoopOutcome | null => {
-    if (!r.failedUnits?.length) { reviewFailures = 0; return null; }
+    if (!r.failedUnits?.length) { reviewFailures[phase] = 0; return null; }
+    const spent = r.failedUnits.find((u) => isSpentAccountFailure(u.error));
+    if (spent) {
+      return { status: "escalate", route: "hint", phase, reason: `[reviewer-account-spent] ${r.failedUnits.length} review unit(s) have no verdict: a reviewer's account is at its usage limit. Resume after the window resets or with another account; an earlier resume halts here again. ${spent.error.slice(0, 600)}` };
+    }
     const what = r.failedUnits.map((u) => `${u.label}: ${u.error.split("\n")[0].slice(0, 160)}`).join("; ");
-    if (++reviewFailures < 2) {
+    const failures = (reviewFailures[phase] ?? 0) + 1;
+    reviewFailures[phase] = failures;
+    if (failures < 2) {
       console.warn(`[f${phase}] ${r.failedUnits.length} review unit(s) failed; repeating the pass once: ${what}`);
       return null;
     }

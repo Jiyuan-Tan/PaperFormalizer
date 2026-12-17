@@ -727,13 +727,14 @@ describe("F4 convergence receipts", () => {
         fingerprints: async () => scanned,
       });
       expect(r.ok).toBe(true);
-      // every unit: the first reviewer's call (schema-constrained), then the second's — its own call, the same prompt
+      // every unit: the second reviewer's call and the first's (schema-constrained) — two calls, the same prompt
       const unit = (c: { prompt: string }) => c.prompt.match(/### ([^\s(]+) \(/)?.[1];
       expect(calls.map(unit).sort()).toEqual(["L-1", "L-1", "T-1", "T-1", "d1", "d1"]);
       const t1 = calls.filter((c) => unit(c) === "T-1");
       expect(t1[1]!.prompt).toBe(t1[0]!.prompt);
-      expect(t1.map((c) => Boolean(c.outputSchema))).toEqual([true, false]);
-      expect(t1[1]).toMatchObject({ sandboxMode: "read-only", model: MODELS.codexKernel });
+      // the second reviewer (no output schema) is called first (its spent account must cost no first review)
+      expect(t1.map((c) => Boolean(c.outputSchema))).toEqual([false, true]);
+      expect(t1[0]).toMatchObject({ sandboxMode: "read-only", model: MODELS.codexKernel });
       // both receipts are written, in the same two slots the merge reads
       expect(Object.keys(r.graph.convergenceReview!.t1).sort()).toEqual(["claude", "codex"]);
       const log = await readFile(pipelineLogPath(own, "q"), "utf8");
@@ -800,6 +801,22 @@ describe("F4 convergence receipts", () => {
     expect(next.seen).toEqual(["claude:T-1", "codex:T-1"]);
     expect(next.r.ok).toBe(true);
     expect(Object.keys(next.r.graph.convergenceReview!).sort()).toEqual(["d1", "l1", "t1"]);
+  });
+
+  it("a spent claude account pays for no codex review and ends the pass: units not yet dispatched are reported failed, not sent", async () => {
+    await writeFile(join(root, "T1.lean"), LEAN);
+    const ids = Array.from({ length: 10 }, (_, i) => `t${i + 1}`);
+    let g = createEmptyGraph("q");
+    for (const id of ids) g = setLean(addNode(g, { id, kind: "theorem", provenance: "from-note", nl_statement: `claim ${id}`, tex_anchor: "" }), id, "t1_thm", "T1.lean");
+    const { r, seen } = await round(g, root, (prompt, peer) => {
+      if (peer === "claude") throw new Error("claude failed: claude usage limit reached — wait for the window to reset");
+      return okVerdict(prompt);
+    });
+    expect(seen.filter((s) => s.startsWith("codex:"))).toEqual([]);
+    expect(seen.length).toBeLessThanOrEqual(6); // the units already under way
+    expect(r.failedUnits).toHaveLength(ids.length);
+    expect(r.failedUnits!.every((u) => u.error.includes("usage limit"))).toBe(true);
+    expect(r.blocking).toEqual([]);
   });
 
   it("a pass that died after its last receipt, before the graph was saved: the next pass spends no model call and the graph holds every receipt", async () => {

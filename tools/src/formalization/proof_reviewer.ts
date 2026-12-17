@@ -56,7 +56,7 @@ import {
   type GraphNode,
   type AssumptionClass,
 } from "../graph/types.js";
-import type { CodexRunInput } from "../shared/codex.js";
+import { isSpentAccountFailure, type CodexRunInput } from "../shared/codex.js";
 import { CodexAuthError } from "../shared/codex_auth.js";
 import type { ClaudeRunInput } from "../workers/claude.js";
 import { dispatchAgent, dispatchClaudeAgent } from "../framework/agent_dispatch.js";
@@ -1157,6 +1157,9 @@ export async function runReviewer(args: {
   // used to reject the whole wave, discarding the sibling units' paid verdicts and unwinding the
   // run. A dead login (`CodexAuthError`) still throws: nothing after it can succeed.
   const failedUnits: NonNullable<ReviewerResult["failedUnits"]> = [];
+  // A reviewer's account ran out: no later unit of the pass can be dual-reviewed, so none is
+  // dispatched — the other reviewer's half would be paid for and then thrown away.
+  let spentAccount: string | null = null;
   // Run one tier unit. F2.5 is always Codex-only. F4 (convergence) dual-reviews EVERY unit with
   // the Claude peer. A parse failure surfaces a gate-level escalate (no obj_id → routes to the
   // orchestrator, not an F2 re-scaffold of one object); the other units' verdicts still apply.
@@ -1166,11 +1169,16 @@ export async function runReviewer(args: {
     effort: "high" | "medium",
     expectedIds: string[],
   ): Promise<ReviewerOutput> => {
+    if (spentAccount !== null) {
+      failedUnits.push({ label, targets: expectedIds, error: spentAccount });
+      return EMPTY;
+    }
     try {
       return await runUnitOrThrow(label, prompt, effort, expectedIds);
     } catch (err) {
       if (err instanceof CodexAuthError) throw err;
       const error = err instanceof Error ? err.message : String(err);
+      if (isSpentAccountFailure(error)) spentAccount ??= error;
       console.warn(`[f${args.mode === "convergence" ? "4" : "2.5"}] review unit ${label} failed (its targets stay unreviewed this pass): ${error.slice(0, 300)}`);
       failedUnits.push({ label, targets: expectedIds, error });
       return EMPTY;
@@ -1235,11 +1243,12 @@ export async function runReviewer(args: {
             input: { prompt, cwd: args.ctx.repoRoot, model: MODELS.claudeMain, allowedTools: ["Read", "Grep", "Glob"] },
           })
       : null;
-    const codex = await dispatchCodexPeer();
+    // The Claude peer goes first: when its account is spent, no codex review is paid for.
     let claudeRaw: string | null = null;
     if (args.mode === "convergence" && dispatchClaudePeer) {
       claudeRaw = await dispatchClaudePeer();
     }
+    const codex = await dispatchCodexPeer();
     if (args.debugLogDir) {
       const log =
         `\n===== reviewer ${args.mode}/${claudeRaw ? "dual" : "codex"} :: ${effort} :: ${label} =====\n` +
