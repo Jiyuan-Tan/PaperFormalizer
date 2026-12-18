@@ -4,6 +4,7 @@ import { MODELS } from "../models.js";
 import { runCodex as realRunCodex } from "../shared/codex.js";
 import { expectStringJsonOutput } from "../shared/codex_json.js";
 import { logAgentCall } from "./log.js";
+import { withTokenLedger } from "../token_usage.js";
 import type { ToolkitConfig } from "../toolkit/config.js";
 import { buildReviewerPrompt, toolkitPromptContext } from "./prompts.js";
 import { parseReviewVerdict, type ReviewVerdict } from "./types.js";
@@ -21,7 +22,7 @@ export async function runReviewer(
   let parsed: ReviewVerdict | undefined;
   let parseError: string | undefined;
   try {
-    const res = await deps.runCodex({ prompt, model: MODELS.codexKernel, reasoningEffort: "high", cwd: args.repoRoot, leanProjectPath: args.toolkit.leanProjectPath });
+    const res = await withTokenLedger(deps.runCodex, args.runDir, "study reviewer")({ prompt, model: MODELS.codexKernel, reasoningEffort: "high", cwd: args.repoRoot, leanProjectPath: args.toolkit.leanProjectPath });
     stdout = res.stdout;
     parsed = parseReviewVerdict(expectStringJsonOutput(stdout));
     return parsed;

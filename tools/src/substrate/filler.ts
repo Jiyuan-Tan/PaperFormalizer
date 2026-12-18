@@ -3,6 +3,7 @@ import { runCodex as realRunCodex } from "../shared/codex.js";
 import { MODELS } from "../models.js";
 import { mapLimit } from "../formalization/reviewer_verdicts.js";
 import { logAgentCall } from "./log.js";
+import { withTokenLedger } from "../token_usage.js";
 import type { ToolkitConfig } from "../toolkit/config.js";
 import { buildFillerPrompt, toolkitPromptContext } from "./prompts.js";
 import type { CodexPrompt, FillerReport } from "./types.js";
@@ -15,6 +16,7 @@ export async function runFillers(
   deps: FillerDeps = { runCodex: realRunCodex },
 ): Promise<FillerReport[]> {
   const ctx = toolkitPromptContext(args.toolkit);
+  const runCodex = withTokenLedger(deps.runCodex, args.runDir, "study filler");
   return mapLimit(args.prompts, args.concurrency, async (p): Promise<FillerReport> => {
     const prompt = buildFillerPrompt({ toolkit: ctx, leanDir: args.leanDir, modulePrefix: args.modulePrefix, prompt: p });
     const t0 = Date.now();
@@ -22,7 +24,7 @@ export async function runFillers(
     let ok = false;
     let errMsg: string | undefined;
     try {
-      const res = await deps.runCodex({
+      const res = await runCodex({
         prompt,
         model: MODELS.codexKernel,
         reasoningEffort: "medium",

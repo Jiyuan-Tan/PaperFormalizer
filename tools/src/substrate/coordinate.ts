@@ -25,6 +25,7 @@ import { capOnly, spawnWithInactivityTimeout } from "../workers/spawn.js";
 import { bashBinary } from "../local_config.js";
 import { MODELS } from "../models.js";
 import { claudeRoleModel } from "../claude_roles.js";
+import { withClaudeTokenLedger } from "../proposals/curator.js";
 import { runClaude as realRunClaude, writeLeanLspMcpConfig, type ClaudeRunInput } from "../workers/claude.js";
 import { expectStringJsonOutput, persistCodexRaw } from "../shared/codex_json.js";
 import { writeTextAtomic } from "../shared/json_atomic.js";
@@ -88,7 +89,7 @@ export async function runCoordinator(
   try {
     // cwd = the toolkit root: the coordinator sees the staging module and the toolkit it
     // integrates into, and lean-lsp targets the toolkit's Lake project.
-    stdout = await deps.runClaude({
+    stdout = await withClaudeTokenLedger(deps.runClaude, { runDir: args.runDir, stage: "study coordinator" })({
       prompt, model: MODELS.claudeMain, cwd: args.toolkit.toolkitRoot,
       mcpConfigPath: writeLeanLspMcpConfig(args.toolkit.toolkitRoot),
       // its writes confined to the staging directory (never the toolkit, nor the run record's

@@ -3,6 +3,7 @@ import { runCodex as realRunCodex } from "../shared/codex.js";
 import { MODELS } from "../models.js";
 import { expectStringJsonOutput } from "../shared/codex_json.js";
 import { logAgentCall } from "./log.js";
+import { withTokenLedger } from "../token_usage.js";
 import type { ToolkitConfig } from "../toolkit/config.js";
 import { buildScaffolderPrompt, toolkitPromptContext } from "./prompts.js";
 import { parseScaffolderOutput, type ScaffolderOutput, type RoundReport, type ReviewVerdict } from "./types.js";
@@ -25,7 +26,7 @@ export async function runScaffolder(
   let parsed: ScaffolderOutput | undefined;
   let parseError: string | undefined;
   try {
-    const result = await deps.runCodex({
+    const result = await withTokenLedger(deps.runCodex, args.runDir, "study scaffolder")({
       prompt,
       model: MODELS.codexKernel,
       reasoningEffort: "high",
