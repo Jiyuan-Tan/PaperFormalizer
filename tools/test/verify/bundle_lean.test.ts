@@ -103,10 +103,11 @@ describe("bundle/lean is a standalone Lake project", () => {
   });
 
   it("requires a path library from its public git form when the catalogue gives one, instead of vendoring it", () => {
-    const pub = { git: "https://github.com/x/statlean-adapted", rev: "d".repeat(40) };
+    const pub = { git: "https://github.com/x/formalizer", rev: "d".repeat(40), subDir: "third_party/StatLean" };
     const catalog: Catalog = { ...CATALOG, libraries: { ...CATALOG.libraries, StatLean: { ...CATALOG.libraries.StatLean!, public: pub } } };
     const [r] = planRequires({ catalog, roots: ["StatLean"], toolkit: new Map([["StatLean", { name: "StatLean", path: "../third_party/StatLean" }]]), toolkitRoot: "/tk", libraryRoot: "/repo" });
-    expect(r).toMatchObject({ name: "StatLean", form: "git", git: pub.git, rev: pub.rev });
+    expect(r).toMatchObject({ name: "StatLean", form: "git", git: pub.git, rev: pub.rev, subDir: pub.subDir });
+    expect(renderLakefile({ name: "p", libs: ["P"], requires: [r!], toolkitLakefile: null })).toContain(`git = "${pub.git}"\nrev = "${pub.rev}"\nsubDir = "third_party/StatLean"\n`);
     expect(r!.path).toBeUndefined();
     expect(r!.fromToolkit).toBeUndefined();
   });

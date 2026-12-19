@@ -60,8 +60,9 @@
         "path": "third_party/StatLean"
       },
       "public": {
-        "git": "https://github.com/Jiyuan-Tan/StatLean-adapted",
-        "rev": "a4a30e8ef6b5e97e3582ccd8d69480462ef094e1"
+        "git": "https://github.com/Jiyuan-Tan/PaperFormalizer",
+        "rev": "577f82b7a6f8110ef1b3ae1bf384a00675e8bcd7",
+        "subDir": "third_party/StatLean"
       },
       "lib": "StatLean",
       "fetch_cache": "port/build_cache.sh fetch"

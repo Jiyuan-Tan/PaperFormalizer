@@ -4,8 +4,8 @@
  * The bundle may depend only on the public base libraries — Mathlib and the catalogued domain
  * libraries (`tools/data/libraries.json`) — each required in its PUBLIC form (git url + rev); a
  * catalogued library used from a `path` under `third_party/` is required from its `public` git form
- * when the catalogue gives one (the same files, checked by `compareLocal`), else vendored into
- * `vendor/<name>/`. Everything of the owner's personal toolkit the paper uses is copied in.
+ * when the catalogue gives one (a folder of a public repository with the same files, checked by
+ * `compareLocal`), else vendored into `vendor/<name>/`. Everything of the owner's personal toolkit the paper uses is copied in.
  *
  * Pure helpers and two checks, all without `lake` or the network:
  *   - `checkSelfContained`: every import of every file resolves inside the bundle or to a required
@@ -112,6 +112,8 @@ export interface BundleRequire {
   form: "git" | "vendored";
   git?: string;
   rev?: string;
+  /** Git: the folder of the repository that is the package (Lake's `subDir`), when not its root. */
+  subDir?: string;
   /** `vendor/<name>` (vendored). */
   path?: string;
   /** Vendored: the directory it is copied from. */
@@ -157,7 +159,7 @@ export function planRequires(a: { catalog: Catalog; roots: Iterable<string>; too
       const built = own?.git && sameRepo(own.git, l.require.git) ? [a.manifest?.get(name), own.rev].find((r) => r !== undefined && COMMIT.test(r)) : undefined;
       return { name, lib: l.lib, form: "git", git: l.require.git, rev: built ?? l.require.rev, catalogRev: l.require.rev, ...(built ? { fromToolkit: true as const } : {}), provides, summary: l.summary };
     }
-    if (l.public) return { name, lib: l.lib, form: "git", git: l.public.git, rev: l.public.rev, catalogRev: l.public.rev, provides, summary: l.summary };
+    if (l.public) return { name, lib: l.lib, form: "git", git: l.public.git, rev: l.public.rev, ...(l.public.subDir ? { subDir: l.public.subDir } : {}), catalogRev: l.public.rev, provides, summary: l.summary };
     const own = a.toolkit.get(name)?.path;
     return { name, lib: l.lib, form: "vendored", path: `vendor/${name}`, source: own ? path.resolve(a.toolkitRoot, own) : path.join(a.libraryRoot, l.require.path), provides, summary: l.summary };
   });
@@ -203,7 +205,7 @@ export function renderLakefile(a: { name: string; libs: readonly string[]; requi
     "",
   ];
   for (const r of a.requires) {
-    L.push(`# ${r.summary}`, "[[require]]", `name = "${r.name}"`, ...(r.form === "git" ? [`git = "${r.git}"`, `rev = "${r.rev}"`] : [`path = "${r.path}"`]), "");
+    L.push(`# ${r.summary}`, "[[require]]", `name = "${r.name}"`, ...(r.form === "git" ? [`git = "${r.git}"`, `rev = "${r.rev}"`, ...(r.subDir ? [`subDir = "${r.subDir}"`] : [])] : [`path = "${r.path}"`]), "");
   }
   for (const lib of a.libs) {
     const own = tables.find((t) => t.name === "lean_lib" && tomlString(t, "name") === lib);
@@ -383,7 +385,7 @@ const short = (rev: string): string => rev.slice(0, 12);
 export async function compareLocal(r: BundleRequire, dir: string | null, imports: Iterable<string>, o: { git?: Git; publicTree?: PublicTree | undefined; verifyCommand?: string | undefined } = {}): Promise<LocalCompare> {
   const git = o.git ?? readOnlyGit;
   const base = { name: r.name, public_git: r.git!, public_rev: r.rev!, uncommitted: 0, changed: [] as string[] };
-  const how = `${o.verifyCommand ? `\`${o.verifyCommand}\` compares them over the network; by hand: ` : ""}\`git hash-object <file>\` in the local checkout against the blob hashes of \`${r.git}\` at \`${r.rev}\``;
+  const how = `${o.verifyCommand ? `\`${o.verifyCommand}\` compares them over the network; by hand: ` : ""}\`git hash-object <file>\` in the local checkout against the blob hashes of \`${r.git}\` at \`${r.rev}\`${r.subDir ? ` under \`${r.subDir}/\`` : ""}`;
   if (!dir || !existsSync(dir)) return { ...base, local_rev: null, files: {}, status: "unverified", detail: `the local copy of ${r.name} this development was built against was not found, so what was built against is not recorded and was not compared with the public revision ${short(r.rev!)} this bundle requires` };
   const files: Record<string, string> = {};
   for (const f of reachedFiles(dir, imports)) files[f] = blobHash(readFileSync(path.join(dir, f)));
@@ -394,7 +396,12 @@ export async function compareLocal(r: BundleRequire, dir: string | null, imports
   const uncommitted = atHead ? Object.entries(files).filter(([f, h]) => atHead.get(f) !== h).length : 0;
   const built = `built against a local copy of ${r.name}${local ? ` (its commit ${short(local)}${uncommitted > 0 ? `, with ${uncommitted} of the files reached changed since` : ""})` : ""}: ${n} file(s) of it are reached, recorded by content hash in \`built-against.json\``;
   const offline = git(dir, ["cat-file", "-e", `${r.rev}^{commit}`]).ok ? lsTree(git, dir, r.rev!) : null;
-  const pub = offline ? { files: offline, partial: false } : o.publicTree ? await o.publicTree(r.git!, r.rev!, Object.keys(files)) : null;
+  // a package in a folder of its repository (`subDir`): the public listing is read under it and
+  // keyed by paths relative to it, as `files` is (offline, `ls-tree` in `dir` already is)
+  const sub = r.subDir ? `${r.subDir.replace(/\/+$/u, "")}/` : "";
+  const listed = !offline && o.publicTree ? await o.publicTree(r.git!, r.rev!, Object.keys(files).map((f) => sub + f)) : null;
+  const online = listed && sub ? { files: new Map([...listed.files].flatMap(([f, h]) => (f.startsWith(sub) ? [[f.slice(sub.length), h] as const] : []))), partial: listed.partial } : listed;
+  const pub = offline ? { files: offline, partial: false } : online;
   if (!pub) return { ...base, local_rev: local, uncommitted, files, status: "unverified", detail: `${built}. That they are the files of the public revision ${short(r.rev!)} this bundle requires was NOT verified${o.publicTree ? " (the public revision could not be read)" : " (not possible offline)"}: ${how}` };
   const changed = Object.entries(files).filter(([f, h]) => pub.files.get(f) !== h).map(([f]) => f);
   const missing = changed.filter((f) => !pub.files.has(f));

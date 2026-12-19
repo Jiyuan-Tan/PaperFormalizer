@@ -513,7 +513,7 @@ async function writeLean(a: BundleArgs, dir: string, names: Record<string, strin
   R.push(`\`lake build\` builds ${libs.map((l) => `\`${l}\``).join(" and ")} (\`${module}\` is the paper). There is no \`lake-manifest.json\`: Lake writes it on the first command, from the revisions the lakefile pins.`, "");
   if (unbuilt.length > 0) R.push(`${unbuilt.length} file(s) of \`${rel}/\` are not imported by the paper's root module and are not built: ${unbuilt.map((m) => `\`${m}\``).join(", ")}.`, "");
   R.push("## Libraries it requires", "");
-  for (const r of git) R.push(`- \`${r.name}\` (${r.summary}): \`${r.git}\` at \`${r.rev}\`${r.provides.length > 0 ? `; it brings in ${r.provides.map((p) => `\`${p}\``).join(", ")}` : ""}`);
+  for (const r of git) R.push(`- \`${r.name}\` (${r.summary}): \`${r.git}\` at \`${r.rev}\`${r.subDir ? `, folder \`${r.subDir}/\`` : ""}${r.provides.length > 0 ? `; it brings in ${r.provides.map((p) => `\`${p}\``).join(", ")}` : ""}`);
   for (const r of vendored) R.push(`- \`${r.name}\` (${r.summary}): no public repository carries the adapted copy this was built with, so it is included in \`${r.path}/\` with its licence${existsSync(path.join(lean, r.path!, "UPSTREAM.md")) ? ` (\`${r.path}/UPSTREAM.md\`: where it comes from)` : ""}`);
   R.push("");
   // a reminder, never a refusal: the paper was checked on the version it pins

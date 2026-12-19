@@ -434,9 +434,9 @@ V6 also writes `runs/<slug>/bundle/`, a self-contained directory:
   `lake exe cache get` and `lake build`: the paper's Lean code, the modules of your toolkit it
   imports (and theirs — nothing else of your toolkit), a generated `lakefile.toml` that requires
   only the public base libraries the code imports (Mathlib and each catalogued library at its
-  public git url and revision; a library under `third_party/` is required from the public
-  repository holding the same files when the catalogue names one (StatLean: `StatLean-adapted`), else
-  copied into `lean/vendor/<name>/` with its licence), `lean-toolchain` at the pin, `Check.lean` (prints
+  public git url and revision; a library under `third_party/` is required from that folder of the
+  public PaperFormalizer repository when the catalogue names a revision of it (StatLean), else copied
+  into `lean/vendor/<name>/` with its licence), `lean-toolchain` at the pin, `Check.lean` (prints
   the axioms of every result: `lake env lean Check.lean`), and a README listing the results and
   where each library comes from. There is no `lake-manifest.json`: Lake writes it on the first
   command from the pinned revisions. Two checks are recorded in `bundle.json` and the README:
