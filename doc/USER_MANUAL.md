@@ -504,7 +504,7 @@ would refuse — it applies the registry's own rules first, one line per problem
 seal, a file outside the bundle's layout or one the seal does not name, a dotfile, a symbolic link,
 an `.html`, `.xml`, `.js` or `.svg` file, a path over 255 bytes or whose last part is over 100
 bytes (the archive's limits), a file over 24 MB or a bundle over
-60 MB or 3000 files. Otherwise it prints what will be published and the warning, and asks you to
+100 MB or 3000 files. Otherwise it prints what will be published and the warning, and asks you to
 type the slug. **Only you can answer**: there is no flag that skips the question, and without a
 terminal (a script, an agent) the command prints the summary and refuses; `--dry-run` prints the
 same and stops. What is sent is what was shown: the bundle is read again at the send, and a file

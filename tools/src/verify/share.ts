@@ -43,7 +43,7 @@ const REGISTRY_SLUG = /^[a-z0-9][a-z0-9_-]{0,79}$/u;
 /** What the registry takes. These MIRROR its check, `checks/check_paper.mjs` of the registry
  *  (PaperFormalizerPapers) — the limits, the layout, the types a browser would run — so that a
  *  bundle it would refuse is refused here, before anything is shown or sent. Keep the two in step. */
-const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
+const MAX_TOTAL_BYTES = 100 * 1024 * 1024;
 const MAX_FILE_BYTES = 24 * 1024 * 1024;
 const MAX_FILES = 3000;
 /** A path's limit — the share service's manifest check holds it too. */
