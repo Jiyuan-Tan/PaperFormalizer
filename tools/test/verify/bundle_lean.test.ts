@@ -102,6 +102,15 @@ describe("bundle/lean is a standalone Lake project", () => {
     expect(planRequires({ catalog: CATALOG, roots: ["FoML"], toolkit: new Map(), toolkitRoot: "/tk", libraryRoot: "/repo" })[0]).toMatchObject({ name: "FoML", form: "vendored", path: "vendor/FoML", source: path.join("/repo", "third_party/foml") });
   });
 
+  it("requires a path library from its public git form when the catalogue gives one, instead of vendoring it", () => {
+    const pub = { git: "https://github.com/x/statlean-adapted", rev: "d".repeat(40) };
+    const catalog: Catalog = { ...CATALOG, libraries: { ...CATALOG.libraries, StatLean: { ...CATALOG.libraries.StatLean!, public: pub } } };
+    const [r] = planRequires({ catalog, roots: ["StatLean"], toolkit: new Map([["StatLean", { name: "StatLean", path: "../third_party/StatLean" }]]), toolkitRoot: "/tk", libraryRoot: "/repo" });
+    expect(r).toMatchObject({ name: "StatLean", form: "git", git: pub.git, rev: pub.rev });
+    expect(r!.path).toBeUndefined();
+    expect(r!.fromToolkit).toBeUndefined();
+  });
+
   it("pins a library where the toolkit built on it: its manifest's commit, else its lakefile's rev; a path or another repository keeps the catalogue's", () => {
     const pin = (toolkit: Map<string, { name: string; path?: string; git?: string; rev?: string }>, manifest?: Map<string, string>) =>
       planRequires({ catalog: CATALOG, roots: ["Causalean"], toolkit, toolkitRoot: "/tk", libraryRoot: "/repo", ...(manifest ? { manifest } : {}) })[0]!;

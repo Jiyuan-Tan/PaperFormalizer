@@ -15,6 +15,9 @@ import { bashBinary } from "../local_config.js";
 const LibrarySchema = z.object({
   summary: z.string(),
   require: z.union([z.object({ git: z.string(), rev: z.string() }), z.object({ path: z.string() })]),
+  /** For a library the toolkit uses from a `path`: the public repository and commit holding the same
+   *  files, which a shared paper's bundle requires instead of carrying a copy (`vendor/<name>`). */
+  public: z.object({ git: z.string(), rev: z.string() }).optional(),
   /** The library's root module (what an index walks). */
   lib: z.string(),
   /** Libraries this one already brings in (its own dependencies): never required beside it. */

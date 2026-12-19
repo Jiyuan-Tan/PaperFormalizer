@@ -3,7 +3,8 @@
  *
  * The bundle may depend only on the public base libraries — Mathlib and the catalogued domain
  * libraries (`tools/data/libraries.json`) — each required in its PUBLIC form (git url + rev); a
- * catalogued library with no public form (a `path` under `third_party/`) is vendored into
+ * catalogued library used from a `path` under `third_party/` is required from its `public` git form
+ * when the catalogue gives one (the same files, checked by `compareLocal`), else vendored into
  * `vendor/<name>/`. Everything of the owner's personal toolkit the paper uses is copied in.
  *
  * Pure helpers and two checks, all without `lake` or the network:
@@ -156,6 +157,7 @@ export function planRequires(a: { catalog: Catalog; roots: Iterable<string>; too
       const built = own?.git && sameRepo(own.git, l.require.git) ? [a.manifest?.get(name), own.rev].find((r) => r !== undefined && COMMIT.test(r)) : undefined;
       return { name, lib: l.lib, form: "git", git: l.require.git, rev: built ?? l.require.rev, catalogRev: l.require.rev, ...(built ? { fromToolkit: true as const } : {}), provides, summary: l.summary };
     }
+    if (l.public) return { name, lib: l.lib, form: "git", git: l.public.git, rev: l.public.rev, catalogRev: l.public.rev, provides, summary: l.summary };
     const own = a.toolkit.get(name)?.path;
     return { name, lib: l.lib, form: "vendored", path: `vendor/${name}`, source: own ? path.resolve(a.toolkitRoot, own) : path.join(a.libraryRoot, l.require.path), provides, summary: l.summary };
   });
